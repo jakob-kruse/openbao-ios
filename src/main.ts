@@ -270,9 +270,16 @@ function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginM
             403,
           );
         });
-        const auth = reply.auth as { client_token?: string } | undefined;
-        if (!auth?.client_token) throw new Error("The server did not return a token.");
-        token = auth.client_token;
+        const auth = reply.auth as { client_token?: string; mfa_requirement?: MfaRequirement | null } | undefined;
+        if (auth?.mfa_requirement) {
+          const issued = await askForCode(base, ns, auth.mfa_requirement);
+          if (issued === null) return renderLogin("", form);
+          token = issued;
+        } else if (auth?.client_token) {
+          token = auth.client_token;
+        } else {
+          throw new Error("The server did not return a token.");
+        }
       }
       await send("GET", base, "auth/token/lookup-self", { token, namespace: ns });
       localStorage.setItem("address", base);
@@ -294,6 +301,82 @@ function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginM
       form,
     ),
   );
+}
+
+interface MfaRequirement {
+  mfa_request_id: string;
+  mfa_constraints?: Record<string, { any?: { id: string; type?: string; uses_passcode?: boolean }[] }>;
+}
+
+/**
+ * OpenBao login MFA (such as TOTP enforced on userpass): the login answers with an
+ * mfa_requirement and an empty token; sys/mfa/validate with a code returns the real token.
+ * Resolves to the token, or null when the person cancels.
+ */
+function askForCode(address: string, namespace: string, requirement: MfaRequirement): Promise<string | null> {
+  const methods = Object.values(requirement.mfa_constraints ?? {})
+    .map((constraint) => constraint.any?.find((method) => method.uses_passcode !== false) ?? constraint.any?.[0])
+    .filter((method) => method !== undefined);
+  const kind = methods.some((method) => method.type === "totp") ? "authenticator app" : "second factor";
+
+  return new Promise((resolve) => {
+    const code = h("input", {
+      name: "code",
+      inputMode: "numeric",
+      autocomplete: "one-time-code",
+      pattern: "[0-9]*",
+      maxLength: 10,
+      placeholder: "123456",
+    });
+    const status = h("div");
+    const submit = h("button", { type: "submit", className: "primary" }, "Verify");
+    const cancel = h("button", { type: "button", className: "secondary", onclick: () => resolve(null) }, "Cancel");
+    const form = h(
+      "form",
+      { className: "card", noValidate: true },
+      h("label", {}, h("span", {}, `Code from your ${kind}`), code),
+      status,
+      submit,
+      cancel,
+    );
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const value = code.value.replace(/\s+/g, "");
+      if (!value) return code.focus();
+      submit.disabled = true;
+      submit.textContent = "Verifying…";
+      status.replaceChildren();
+      try {
+        const payload = Object.fromEntries(methods.map((method) => [method.id, method.uses_passcode === false ? [] : [value]]));
+        const reply = await send("POST", address, "sys/mfa/validate", {
+          namespace,
+          body: { mfa_request_id: requirement.mfa_request_id, mfa_payload: payload },
+        });
+        const token = (reply.auth as { client_token?: string } | undefined)?.client_token;
+        if (!token) throw new Error("The server did not return a token.");
+        resolve(token);
+      } catch (error) {
+        const text = message(error);
+        status.replaceChildren(
+          errorBox(/MFA credentials not supplied or incorrect|validation failed/i.test(text) ? "That code is wrong or has expired. Try the current one." : text),
+        );
+        submit.disabled = false;
+        submit.textContent = "Verify";
+        code.value = "";
+        code.focus();
+      }
+    };
+    show(
+      h(
+        "main",
+        { className: "login" },
+        h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 72, height: 72 }), h("h1", {}, "Two-step sign-in")),
+        h("p", { className: "muted center" }, `Enter the code from your ${kind} for ${address.replace(/^https?:\/\//, "")}.`),
+        form,
+      ),
+    );
+    code.focus();
+  });
 }
 
 async function signOut() {

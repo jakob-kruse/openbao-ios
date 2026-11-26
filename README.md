@@ -5,7 +5,7 @@ An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vaul
 ## What it does (0.1)
 
 - Connect to a server by address, with an optional namespace.
-- Sign in with a token, or with a username and password through a userpass or LDAP auth mount (the mount path can be changed).
+- Sign in with a token, or with a username and password through a userpass or LDAP auth mount (the mount path can be changed). When the server enforces login MFA, such as TOTP, the app asks for the code.
 - See the token's name, policies and remaining TTL.
 - Browse the KV mounts the token can see (from `sys/internal/ui/mounts`), or open a mount by path when the token can't list mounts. KV v1 and v2 both work.
 - Browse folders and read secrets. Values are masked until you tap Show, and Copy puts one on the clipboard. KV v2 shows the version and when it was written, and says when the latest version is deleted.
