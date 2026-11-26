@@ -7,15 +7,17 @@ import {
   formatValue,
   fromFields,
   joinPath,
+  kvDeletePath,
   kvPath,
+  kvUndeletePath,
   type KvVersion,
   type Mount,
   normalizeAddress,
   parseKeys,
   parseMounts,
   parseReply,
-  parseSecret,
   type Reply,
+  readSecret,
   type Secret,
   secretName,
   toFields,
@@ -37,7 +39,8 @@ type Screen =
   | { kind: "folder"; mount: Mount; path: string }
   | { kind: "secret"; mount: Mount; path: string }
   /** Edits the secret at path, or creates a new one in the folder at path when secret is missing. */
-  | { kind: "edit"; mount: Mount; path: string; secret?: Secret };
+  | { kind: "edit"; mount: Mount; path: string; secret?: Secret }
+  | { kind: "delete"; mount: Mount; path: string; secret: Secret };
 
 const native = "__TAURI_INTERNALS__" in window;
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -419,7 +422,8 @@ async function render() {
     if (screen.kind === "mounts") await renderMounts();
     else if (screen.kind === "folder") await renderFolder(screen.mount, screen.path);
     else if (screen.kind === "secret") await renderSecret(screen.mount, screen.path);
-    else renderEditor(screen.mount, screen.path, screen.secret);
+    else if (screen.kind === "edit") renderEditor(screen.mount, screen.path, screen.secret);
+    else renderDelete(screen.mount, screen.path, screen.secret);
   } catch (error) {
     // OpenBao answers an expired or revoked token with a plain 403, like a missing policy;
     // only a failing lookup-self tells them apart.
@@ -568,7 +572,7 @@ async function renderSecret(mount: Mount, path: string) {
   const subtitle = joinPath(mount.path, path);
   show(header(title, subtitle, back), h("main", {}, loading()));
 
-  const secret = parseSecret(await call("GET", kvPath(mount, path, "read")), mount.version);
+  const secret = await readSecret(call("GET", kvPath(mount, path, "read")), mount.version);
   const entries = Object.entries(secret.values ?? {});
 
   const list = h("ul", { className: "list values" });
@@ -599,6 +603,25 @@ async function renderSecret(mount: Mount, path: string) {
     );
   }
 
+  const restoreStatus = h("div");
+  let restore: HTMLButtonElement | null = null;
+  if (mount.version === 2 && secret.deleted && secret.version !== undefined) {
+    const version = secret.version;
+    const button = h("button", { className: "primary wide" }, `Restore version ${version}`);
+    button.onclick = async () => {
+      button.disabled = true;
+      restoreStatus.replaceChildren();
+      try {
+        await call("POST", kvUndeletePath(mount, path), { body: { versions: [version] } });
+        void render();
+      } catch (error) {
+        restoreStatus.replaceChildren(errorBox(message(error)));
+        button.disabled = false;
+      }
+    };
+    restore = button;
+  }
+
   const meta = [
     secret.version !== undefined ? `Version ${secret.version}` : null,
     secret.createdTime ? `Updated ${new Date(secret.createdTime).toLocaleString()}` : null,
@@ -615,12 +638,87 @@ async function renderSecret(mount: Mount, path: string) {
         : entries.length > 0
           ? list
           : h("p", { className: "muted center" }, "This secret has no keys."),
+      restore,
       h(
         "button",
         { className: "secondary wide", onclick: () => push({ kind: "edit", mount, path, secret }) },
         secret.deleted ? "Write a new version" : "Edit",
       ),
+      h("button", { className: "destructive-soft wide", onclick: () => push({ kind: "delete", mount, path, secret }) }, "Delete…"),
+      restoreStatus,
     ),
+  );
+}
+
+/** Asks before deleting, and says plainly what can and can't be undone. */
+function renderDelete(mount: Mount, path: string, secret: Secret) {
+  const name = path.split("/").at(-1)!;
+  const full = joinPath(mount.path, path);
+  const status = h("div");
+
+  const run = async (button: HTMLButtonElement, label: string, scope: "latest" | "all") => {
+    button.disabled = true;
+    button.textContent = "Deleting…";
+    status.replaceChildren();
+    try {
+      await call("DELETE", kvDeletePath(mount, path, scope));
+      // Back to the secret for a recoverable delete, so Restore is right there; to the folder otherwise.
+      stack.pop();
+      if (scope === "all") stack.pop();
+      void render();
+    } catch (error) {
+      status.replaceChildren(errorBox(message(error)));
+      button.disabled = false;
+      button.textContent = label;
+    }
+  };
+
+  const sections: Node[] = [];
+  if (mount.version === 2 && !secret.deleted) {
+    const label = secret.version !== undefined ? `Delete version ${secret.version}` : "Delete the latest version";
+    const soft = h("button", { type: "button", className: "destructive" }, label);
+    soft.onclick = () => void run(soft, label, "latest");
+    sections.push(
+      h(
+        "section",
+        { className: "card" },
+        h("div", { className: "token-name" }, "Delete the latest version"),
+        h(
+          "p",
+          { className: "muted plain" },
+          "Hides the newest version so apps can't read it. Older versions and the history stay, and you can restore it from this secret's screen.",
+        ),
+        soft,
+      ),
+    );
+  }
+
+  const permanent = mount.version === 1 ? "Delete permanently" : "Delete all versions permanently";
+  const confirm = h("input", { name: "confirm", placeholder: name, autocomplete: "off", autocapitalize: "off", spellcheck: false });
+  confirm.setAttribute("autocorrect", "off");
+  const hard = h("button", { type: "button", className: "destructive", disabled: true }, permanent);
+  confirm.oninput = () => (hard.disabled = confirm.value.trim() !== name);
+  hard.onclick = () => void run(hard, permanent, "all");
+  sections.push(
+    h(
+      "section",
+      { className: "card" },
+      h("div", { className: "token-name" }, permanent),
+      h(
+        "p",
+        { className: "muted plain" },
+        mount.version === 1
+          ? "KV v1 keeps no history: the secret is gone for good and can't be restored."
+          : "Destroys every version and the secret's history. This can't be undone.",
+      ),
+      h("label", {}, h("span", {}, `Type “${name}” to confirm`), confirm),
+      hard,
+    ),
+  );
+
+  show(
+    header(`Delete ${name}`, full, back),
+    h("main", { className: "stack" }, h("p", { className: "muted" }, `You're about to delete ${full}.`), ...sections, status),
   );
 }
 

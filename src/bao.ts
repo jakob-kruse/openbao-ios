@@ -44,6 +44,20 @@ export function kvPath(mount: Mount, path: string, action: "list" | "read" | "wr
 }
 
 /**
+ * Where a delete goes. KV v1 has no history, so a delete removes the secret. On KV v2,
+ * "latest" soft-deletes the newest version (it can be undeleted) and "all" deletes the
+ * metadata, which destroys every version for good.
+ */
+export function kvDeletePath(mount: Mount, path: string, scope: "latest" | "all"): string {
+  if (mount.version === 1) return joinPath(mount.path, path);
+  return joinPath(mount.path, scope === "latest" ? "data" : "metadata", path);
+}
+
+export function kvUndeletePath(mount: Mount, path: string): string {
+  return joinPath(mount.path, "undelete", path);
+}
+
+/**
  * The body of a KV write. KV v2 sends check-and-set: cas 0 only creates, cas n only
  * replaces version n, so an edit never overwrites a version someone wrote meanwhile.
  */
@@ -115,6 +129,8 @@ export class BaoError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** The reply's JSON, which KV v2 still sends with a 404 for a deleted version. */
+    readonly json?: unknown,
   ) {
     super(message);
   }
@@ -142,7 +158,7 @@ export function parseReply(reply: Reply): Record<string, unknown> {
     if (/check-and-set parameter did not match/i.test(detail)) {
       throw new BaoError("Someone changed this secret since you opened it. Go back, reopen it and edit again.", reply.status);
     }
-    throw new BaoError(detail || fallback, reply.status);
+    throw new BaoError(detail || fallback, reply.status, json);
   }
   return isRecord(json) ? json : {};
 }
@@ -182,6 +198,20 @@ export interface Secret {
   version?: number;
   createdTime?: string;
   deleted: boolean;
+}
+
+/** Reads a secret reply; for KV v2 a 404 that still has metadata is a deleted version, not a missing secret. */
+export async function readSecret(reply: Promise<Record<string, unknown>>, version: KvVersion): Promise<Secret> {
+  try {
+    return parseSecret(await reply, version);
+  } catch (error) {
+    const json = error instanceof BaoError ? error.json : undefined;
+    const data = isRecord(json) && isRecord(json.data) ? json.data : undefined;
+    if (version === 2 && error instanceof BaoError && error.status === 404 && data && isRecord(data.metadata)) {
+      return parseSecret(json as Record<string, unknown>, version);
+    }
+    throw error;
+  }
 }
 
 export function parseSecret(json: Record<string, unknown>, version: KvVersion): Secret {

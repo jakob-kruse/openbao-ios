@@ -391,3 +391,32 @@ textarea {
   color: var(--error);
   flex-shrink: 0;
 }
+
+.destructive,
+.destructive-soft {
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-weight: 600;
+}
+
+.destructive {
+  background: var(--error);
+  color: #fff;
+}
+
+.destructive:disabled {
+  opacity: 0.4;
+}
+
+.destructive-soft {
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  color: var(--error);
+}
+
+main > .wide + .wide {
+  margin-top: 10px;
+}
+
+.plain {
+  margin: 0;
+}

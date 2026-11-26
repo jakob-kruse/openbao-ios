@@ -3,12 +3,15 @@ import {
   apiUrl,
   BaoError,
   fromFields,
+  kvDeletePath,
   kvPath,
+  kvUndeletePath,
   normalizeAddress,
   parseKeys,
   parseMounts,
   parseReply,
   parseSecret,
+  readSecret,
   secretName,
   toFields,
   writeBody,
@@ -125,5 +128,25 @@ describe("writing", () => {
     expect(() =>
       parseReply({ status: 400, body: '{"errors":["check-and-set parameter did not match the current version"]}' }),
     ).toThrow(/Someone changed this secret/);
+  });
+});
+
+describe("deleting", () => {
+  test("soft-deletes or destroys KV v2 and removes KV v1", () => {
+    const v2 = { path: "secret/", version: 2 as const, description: "" };
+    const v1 = { path: "kv/", version: 1 as const, description: "" };
+    expect(kvDeletePath(v2, "apps/db", "latest")).toBe("secret/data/apps/db");
+    expect(kvDeletePath(v2, "apps/db", "all")).toBe("secret/metadata/apps/db");
+    expect(kvUndeletePath(v2, "apps/db")).toBe("secret/undelete/apps/db");
+    expect(kvDeletePath(v1, "apps/db", "all")).toBe("kv/apps/db");
+  });
+});
+
+describe("reading deleted versions", () => {
+  test("a KV v2 404 with metadata is a deleted version, a bare 404 stays an error", async () => {
+    const deleted = '{"data":{"data":null,"metadata":{"version":3,"deletion_time":"2026-11-26T15:08:13Z"}}}';
+    const secret = await readSecret(Promise.resolve().then(() => parseReply({ status: 404, body: deleted })), 2);
+    expect(secret).toMatchObject({ deleted: true, version: 3, values: null });
+    await expect(readSecret(Promise.resolve().then(() => parseReply({ status: 404, body: '{"errors":[]}' })), 2)).rejects.toThrow("Not found.");
   });
 });
