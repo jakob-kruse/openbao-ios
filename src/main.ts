@@ -6,6 +6,7 @@ import {
   type Field,
   formatValue,
   fromFields,
+  isMissingMount,
   joinPath,
   kvDeletePath,
   kvPath,
@@ -598,6 +599,11 @@ async function renderFolder(mount: Mount, path: string) {
   try {
     keys = parseKeys(await call("GET", kvPath(mount, path, "list"), { list: true }));
   } catch (error) {
+    if (isMissingMount(error)) return renderMissingMount(mount, title, subtitle);
+    // Without access to a path, OpenBao answers 403 whether or not the mount exists.
+    if (error instanceof BaoError && error.status === 403 && path === "") {
+      throw new BaoError(`You don't have access to ${mount.path}, or nothing is mounted there.`, 403);
+    }
     if (error instanceof BaoError && error.status === 404) keys = [];
     else throw error;
   }
@@ -618,6 +624,67 @@ async function renderFolder(mount: Mount, path: string) {
       {},
       keys.length > 0 ? list : h("p", { className: "muted center" }, "No secrets here."),
       h("button", { className: "secondary wide", onclick: () => push({ kind: "edit", mount, path }) }, "New secret"),
+    ),
+  );
+}
+
+/** The server has nothing mounted at mount.path: say so, and offer to create a KV mount there. */
+function renderMissingMount(mount: Mount, title: string, subtitle: string) {
+  const name = mount.path.replace(/\/$/, "");
+  const status = h("div");
+  const label = `Create KV v${mount.version} mount ${mount.path}`;
+  const create = h("button", { className: "primary wide" }, label);
+  // An in-page confirmation: WKWebView doesn't reliably show window.confirm.
+  const confirmBox = h(
+    "section",
+    { className: "card confirm-mount", hidden: true },
+    h("p", { className: "plain" }, `Create a new KV version ${mount.version} secret engine at ${mount.path} on ${session!.address.replace(/^https?:\/\//, "")}?`),
+  );
+  const yes = h("button", { className: "primary" }, "Yes, create it");
+  const no = h("button", { className: "secondary", onclick: () => ((confirmBox.hidden = true), (create.hidden = false)) }, "Cancel");
+  confirmBox.append(yes, no);
+  create.onclick = () => {
+    create.hidden = true;
+    confirmBox.hidden = false;
+  };
+  yes.onclick = async () => {
+    confirmBox.hidden = true;
+    create.hidden = false;
+    create.disabled = true;
+    create.textContent = "Creating…";
+    status.replaceChildren();
+    try {
+      await call("POST", joinPath("sys/mounts", name), {
+        body: { type: "kv", options: { version: String(mount.version) } },
+      });
+      void render();
+    } catch (error) {
+      const text = message(error);
+      status.replaceChildren(
+        errorBox(/permission denied/i.test(text) ? "Your token isn't allowed to create mounts (it needs update on sys/mounts)." : text),
+      );
+      create.disabled = false;
+      create.textContent = label;
+    }
+  };
+  show(
+    header(title, subtitle, back),
+    h(
+      "main",
+      {},
+      h(
+        "section",
+        { className: "card" },
+        h("div", { className: "token-name" }, `${mount.path} doesn't exist`),
+        h(
+          "p",
+          { className: "muted plain" },
+          `This server has no secret engine mounted at ${mount.path}, so there's nothing to list and no place to save secrets yet. Check the path for typos, or create a new key/value mount here.`,
+        ),
+      ),
+      create,
+      confirmBox,
+      status,
     ),
   );
 }

@@ -469,3 +469,11 @@ main > .wide + .wide {
 .cover .stack {
   margin-top: 32px;
 }
+
+[hidden] {
+  display: none !important;
+}
+
+.confirm-mount {
+  margin-top: 16px;
+}

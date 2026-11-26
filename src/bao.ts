@@ -158,6 +158,9 @@ export function parseReply(reply: Reply): Record<string, unknown> {
     if (/check-and-set parameter did not match/i.test(detail)) {
       throw new BaoError("Someone changed this secret since you opened it. Go back, reopen it and edit again.", reply.status);
     }
+    if (/no handler for route/i.test(detail)) {
+      throw new BaoError("No secret engine is mounted at this path.", reply.status, json);
+    }
     throw new BaoError(detail || fallback, reply.status, json);
   }
   return isRecord(json) ? json : {};
@@ -240,4 +243,9 @@ export function formatTtl(seconds: number): string {
   if (days > 0) return `${days} d ${hours} h`;
   if (hours > 0) return `${hours} h ${minutes} min`;
   return `${Math.max(minutes, 1)} min`;
+}
+
+/** True when the server has no secret engine at the request's mount path. */
+export function isMissingMount(error: unknown): boolean {
+  return error instanceof BaoError && error.status === 404 && error.message === "No secret engine is mounted at this path.";
 }

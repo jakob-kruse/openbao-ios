@@ -3,6 +3,7 @@ import {
   apiUrl,
   BaoError,
   fromFields,
+  isMissingMount,
   kvDeletePath,
   kvPath,
   kvUndeletePath,
@@ -148,5 +149,27 @@ describe("reading deleted versions", () => {
     const secret = await readSecret(Promise.resolve().then(() => parseReply({ status: 404, body: deleted })), 2);
     expect(secret).toMatchObject({ deleted: true, version: 3, values: null });
     await expect(readSecret(Promise.resolve().then(() => parseReply({ status: 404, body: '{"errors":[]}' })), 2)).rejects.toThrow("Not found.");
+  });
+});
+
+describe("missing mounts", () => {
+  test("a route-not-found 404 means the mount doesn't exist, a plain 404 doesn't", () => {
+    const missing = (() => {
+      try {
+        parseReply({ status: 404, body: '{"errors":["no handler for route \\"demo/data/hi\\". route entry not found."]}' });
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(isMissingMount(missing)).toBe(true);
+    expect((missing as Error).message).toBe("No secret engine is mounted at this path.");
+    const plain = (() => {
+      try {
+        parseReply({ status: 404, body: '{"errors":[]}' });
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(isMissingMount(plain)).toBe(false);
   });
 });

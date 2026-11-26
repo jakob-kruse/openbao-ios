@@ -15,6 +15,7 @@ An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vaul
 - Create a secret in a folder (New secret; the name may contain folders, such as `db/password`) and edit a secret's keys and values (Edit). KV v2 writes use check-and-set: a new secret never replaces an existing one, and an edit fails instead of overwriting a version someone wrote after you opened the secret. On KV v1, which has no history, the app checks that a new name is free first, and saving an edit replaces the secret. Values that aren't strings (numbers, objects) are edited as JSON.
 
 - Delete a secret (Delete… on a secret). On KV v2 you can delete only the latest version, which hides it and can be restored from the secret's screen, or delete all versions permanently, which needs the secret's name typed to confirm. On KV v1, which has no history, deleting is permanent and also needs the name typed.
+- Opening a path where nothing is mounted (for example through "Open a mount by path") says so and offers to create a KV mount there, after a confirmation. This needs a token allowed to update `sys/mounts`.
 
 Other secret engines and other auth methods (OIDC, AppRole, certificates) are not in this version.
 
