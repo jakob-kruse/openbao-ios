@@ -2,19 +2,25 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   apiUrl,
   BaoError,
+  formatDuration,
   formatTtl,
   type Field,
   formatValue,
   fromFields,
+  generatePassword,
+  isBrowsable,
   isMissingMount,
   joinPath,
   kvDeletePath,
   kvPath,
   kvUndeletePath,
+  kvVersionsPath,
   type KvVersion,
+  loginFromTokenPath,
   type Mount,
   normalizeAddress,
   parseKeys,
+  parseMetadata,
   parseMounts,
   parseReply,
   type Reply,
@@ -50,7 +56,17 @@ type LoginMethod = "token" | "userpass" | "ldap";
 type Screen =
   | { kind: "mounts" }
   | { kind: "folder"; mount: Mount; path: string }
-  | { kind: "secret"; mount: Mount; path: string }
+  /** A secret, or one of its KV v2 versions when version is set. */
+  | { kind: "secret"; mount: Mount; path: string; version?: number }
+  | { kind: "versions"; mount: Mount; path: string }
+  | { kind: "metadata"; mount: Mount; path: string }
+  | { kind: "engine"; mount: Mount }
+  | { kind: "new-engine"; path?: string }
+  | { kind: "policies" }
+  /** A policy to read and edit, or a new one when name is missing. */
+  | { kind: "policy"; name?: string }
+  | { kind: "tools" }
+  | { kind: "account" }
   /** Edits the secret at path, or creates a new one in the folder at path when secret is missing. */
   | { kind: "edit"; mount: Mount; path: string; secret?: Secret }
   | { kind: "delete"; mount: Mount; path: string; secret: Secret };
@@ -71,9 +87,9 @@ async function send(
   method: string,
   address: string,
   path: string,
-  options: { token?: string; namespace?: string; body?: unknown; list?: boolean } = {},
+  options: { token?: string; namespace?: string; body?: unknown; query?: Record<string, string | number>; wrapTtl?: string } = {},
 ): Promise<Record<string, unknown>> {
-  const url = apiUrl(address, path, options.list);
+  const url = apiUrl(address, path, options.query);
   const body = options.body === undefined ? undefined : JSON.stringify(options.body);
   let reply: Reply;
   try {
@@ -84,11 +100,13 @@ async function send(
         token: options.token ?? null,
         namespace: options.namespace || null,
         body: body ?? null,
+        wrapTtl: options.wrapTtl ?? null,
       });
     } else {
       const headers: Record<string, string> = { "X-Vault-Request": "true" };
       if (options.token) headers["X-Vault-Token"] = options.token;
       if (options.namespace) headers["X-Vault-Namespace"] = options.namespace;
+      if (options.wrapTtl) headers["X-Vault-Wrap-TTL"] = options.wrapTtl;
       const response = await fetch(url, { method, headers, body });
       reply = { status: response.status, body: await response.text() };
     }
@@ -98,7 +116,7 @@ async function send(
   return parseReply(reply);
 }
 
-function call(method: string, path: string, options: { body?: unknown; list?: boolean } = {}) {
+function call(method: string, path: string, options: { body?: unknown; query?: Record<string, string | number>; wrapTtl?: string } = {}) {
   if (!session) throw new BaoError("Not signed in.", 401);
   return send(method, session.address, path, { ...options, token: session.token, namespace: session.namespace });
 }
@@ -473,7 +491,15 @@ async function render() {
   try {
     if (screen.kind === "mounts") await renderMounts();
     else if (screen.kind === "folder") await renderFolder(screen.mount, screen.path);
-    else if (screen.kind === "secret") await renderSecret(screen.mount, screen.path);
+    else if (screen.kind === "secret") await renderSecret(screen.mount, screen.path, screen.version);
+    else if (screen.kind === "versions") await renderVersions(screen.mount, screen.path);
+    else if (screen.kind === "metadata") await renderMetadata(screen.mount, screen.path);
+    else if (screen.kind === "engine") await renderEngine(screen.mount);
+    else if (screen.kind === "new-engine") renderNewEngine(screen.path);
+    else if (screen.kind === "policies") await renderPolicies();
+    else if (screen.kind === "policy") await renderPolicy(screen.name);
+    else if (screen.kind === "tools") renderTools();
+    else if (screen.kind === "account") await renderAccount();
     else if (screen.kind === "edit") renderEditor(screen.mount, screen.path, screen.secret);
     else renderDelete(screen.mount, screen.path, screen.secret);
   } catch (error) {
@@ -520,13 +546,21 @@ async function renderMounts() {
   const list = h("ul", { className: "list" });
   if (mountsResult.ok) {
     for (const mount of mountsResult.mounts) {
+      const browsable = isBrowsable(mount);
       list.append(
-        row("🗄", mount.path, mount.description || `KV version ${mount.version}`, () =>
-          push({ kind: "folder", mount, path: "" }),
+        row(browsable ? "🗄" : "⚙︎", mount.path, mount.description || engineName(mount), () =>
+          push(browsable ? { kind: "folder", mount, path: "" } : { kind: "engine", mount }),
         ),
       );
     }
   }
+  const more = h(
+    "ul",
+    { className: "list" },
+    row("🪪", "Token & account", "Renew, create tokens, change password", () => push({ kind: "account" })),
+    row("📜", "Policies", "Read and edit ACL policies", () => push({ kind: "policies" })),
+    row("🧰", "Tools", "Wrap, unwrap, random, hash", () => push({ kind: "tools" })),
+  );
 
   const manualPath = h("input", { placeholder: "secret/", autocapitalize: "off", spellcheck: false });
   const manualVersion = h(
@@ -565,15 +599,96 @@ async function renderMounts() {
         h("div", { className: "muted" }, `Token: ${typeof info.ttl === "number" ? formatTtl(info.ttl) + until : "unknown"}`),
         session!.faceId ? h("div", { className: "muted" }, `Locked with ${biometry ?? "Face ID"}`) : null,
       ),
-      h("h2", {}, "Key/value mounts"),
+      h("h2", {}, "Secret engines"),
       mountsResult.ok
         ? mountsResult.mounts.length > 0
-          ? list
-          : h("p", { className: "muted" }, "This token can't see any KV mounts.")
+          ? filterable(list)
+          : h("p", { className: "muted" }, "This token can't see any secret engines.")
         : errorBox(`Could not list mounts: ${mountsResult.error}`),
+      h("button", { className: "secondary wide", onclick: () => push({ kind: "new-engine" }) }, "Enable a secret engine"),
       manual,
+      h("h2", {}, "More"),
+      more,
     ),
   );
+}
+
+/** "KV version 2", "Cubbyhole", or the engine type. */
+function engineName(mount: Mount): string {
+  if (mount.type === "cubbyhole") return "Cubbyhole (private to this token)";
+  if (mount.type === undefined || mount.type === "kv" || mount.type === "generic") return `KV version ${mount.version}`;
+  return mount.type;
+}
+
+/** Adds a search field above a long list that hides rows not matching what is typed. */
+function filterable(list: HTMLUListElement, minimum = 8): Node {
+  if (list.children.length < minimum) return list;
+  const search = h("input", { type: "search", placeholder: "Filter", autocapitalize: "off", spellcheck: false, className: "filter" });
+  search.setAttribute("autocorrect", "off");
+  search.oninput = () => {
+    const query = search.value.trim().toLowerCase();
+    for (const item of list.children) {
+      (item as HTMLElement).hidden = query !== "" && !item.textContent!.toLowerCase().includes(query);
+    }
+  };
+  return h("div", { className: "stack" }, search, list);
+}
+
+/**
+ * A button that asks again before it acts: the first tap changes it to the confirm label,
+ * the second runs the action. Used for actions that can't be undone.
+ */
+function confirmButton(label: string, confirmLabel: string, className: string, action: (button: HTMLButtonElement) => Promise<void>) {
+  const button = h("button", { type: "button", className }, label);
+  let armed = false;
+  button.onclick = async () => {
+    if (!armed) {
+      armed = true;
+      button.textContent = confirmLabel;
+      setTimeout(() => {
+        if (armed && !button.disabled) {
+          armed = false;
+          button.textContent = label;
+        }
+      }, 4000);
+      return;
+    }
+    armed = false;
+    button.disabled = true;
+    try {
+      await action(button);
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  };
+  return button;
+}
+
+/** Runs a form action, showing its error in status and restoring the button. */
+async function attempt(button: HTMLButtonElement, busy: string, status: HTMLElement, action: () => Promise<void>) {
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = busy;
+  status.replaceChildren();
+  try {
+    await action();
+  } catch (error) {
+    status.replaceChildren(errorBox(message(error)));
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
+function textInput(props: Partial<Omit<HTMLInputElement, "dataset">> = {}) {
+  const input = h("input", { autocomplete: "off", autocapitalize: "off", spellcheck: false, ...props });
+  input.setAttribute("autocorrect", "off");
+  return input;
+}
+
+function field(label: string, control: HTMLElement, hint?: string) {
+  return h("label", {}, h("span", {}, label), control, hint ? h("span", { className: "hint" }, hint) : null);
 }
 
 function row(icon: string, title: string, detail: string, onclick: () => void) {
@@ -597,7 +712,7 @@ async function renderFolder(mount: Mount, path: string) {
 
   let keys: string[];
   try {
-    keys = parseKeys(await call("GET", kvPath(mount, path, "list"), { list: true }));
+    keys = parseKeys(await call("GET", kvPath(mount, path, "list"), { query: { list: "true" } }));
   } catch (error) {
     if (isMissingMount(error)) return renderMissingMount(mount, title, subtitle);
     // Without access to a path, OpenBao answers 403 whether or not the mount exists.
@@ -622,8 +737,9 @@ async function renderFolder(mount: Mount, path: string) {
     h(
       "main",
       {},
-      keys.length > 0 ? list : h("p", { className: "muted center" }, "No secrets here."),
+      keys.length > 0 ? filterable(list) : h("p", { className: "muted center" }, "No secrets here."),
       h("button", { className: "secondary wide", onclick: () => push({ kind: "edit", mount, path }) }, "New secret"),
+      path === "" ? h("button", { className: "secondary wide", onclick: () => push({ kind: "engine", mount }) }, "Engine settings") : null,
     ),
   );
 }
@@ -689,12 +805,16 @@ function renderMissingMount(mount: Mount, title: string, subtitle: string) {
   );
 }
 
-async function renderSecret(mount: Mount, path: string) {
-  const title = path.split("/").at(-1)!;
+async function renderSecret(mount: Mount, path: string, version?: number) {
+  const name = path.split("/").at(-1)!;
+  const title = version !== undefined ? `${name} · v${version}` : name;
   const subtitle = joinPath(mount.path, path);
   show(header(title, subtitle, back), h("main", {}, loading()));
 
-  const secret = await readSecret(call("GET", kvPath(mount, path, "read")), mount.version);
+  const secret = await readSecret(
+    call("GET", kvPath(mount, path, "read"), version !== undefined ? { query: { version } } : {}),
+    mount.version,
+  );
   const entries = Object.entries(secret.values ?? {});
 
   const list = h("ul", { className: "list values" });
@@ -725,27 +845,69 @@ async function renderSecret(mount: Mount, path: string) {
     );
   }
 
-  const restoreStatus = h("div");
-  let restore: HTMLButtonElement | null = null;
-  if (mount.version === 2 && secret.deleted && secret.version !== undefined) {
-    const version = secret.version;
-    const button = h("button", { className: "primary wide" }, `Restore version ${version}`);
-    button.onclick = async () => {
-      button.disabled = true;
-      restoreStatus.replaceChildren();
-      try {
-        await call("POST", kvUndeletePath(mount, path), { body: { versions: [version] } });
+  const status = h("div");
+  const actions: Node[] = [];
+  const v = secret.version;
+  if (mount.version === 2 && secret.deleted && !secret.destroyed && v !== undefined) {
+    const button = h("button", { className: "primary wide" }, `Restore version ${v}`);
+    button.onclick = () =>
+      void attempt(button, "Restoring…", status, async () => {
+        await call("POST", kvUndeletePath(mount, path), { body: { versions: [v] } });
         void render();
-      } catch (error) {
-        restoreStatus.replaceChildren(errorBox(message(error)));
-        button.disabled = false;
-      }
-    };
-    restore = button;
+      });
+    actions.push(button);
+  }
+
+  if (version === undefined) {
+    actions.push(
+      h(
+        "button",
+        { className: "secondary wide", onclick: () => push({ kind: "edit", mount, path, secret }) },
+        secret.deleted ? "Write a new version" : "Edit",
+      ),
+    );
+    if (!secret.deleted) actions.push(shareButton(secret.values ?? {}, status));
+    if (mount.version === 2) {
+      actions.push(
+        h("button", { className: "secondary wide", onclick: () => push({ kind: "versions", mount, path }) }, "Version history"),
+        h("button", { className: "secondary wide", onclick: () => push({ kind: "metadata", mount, path }) }, "Secret settings"),
+      );
+    }
+    actions.push(h("button", { className: "destructive-soft wide", onclick: () => push({ kind: "delete", mount, path, secret }) }, "Delete…"));
+  } else if (!secret.deleted && v !== undefined) {
+    // An older KV v2 version: make it current again, share it, or delete just this version.
+    const current = h("button", { className: "primary wide" }, `Make version ${v} the current one`);
+    current.onclick = () =>
+      void attempt(current, "Saving…", status, async () => {
+        const metadata = parseMetadata(await call("GET", kvPath(mount, path, "list")));
+        await call("POST", kvPath(mount, path, "write"), { body: writeBody(mount, secret.values ?? {}, metadata.currentVersion) });
+        // Back to the secret, which now shows the new current version.
+        stack.splice(-2, 2);
+        void render();
+      });
+    const remove = h("button", { className: "destructive-soft wide" }, `Delete version ${v}`);
+    remove.onclick = () =>
+      void attempt(remove, "Deleting…", status, async () => {
+        await call("POST", kvVersionsPath(mount, path, "delete"), { body: { versions: [v] } });
+        void render();
+      });
+    actions.push(current, shareButton(secret.values ?? {}, status), remove);
+  }
+  if (mount.version === 2 && version !== undefined && v !== undefined && !secret.destroyed) {
+    actions.push(
+      confirmButton(`Destroy version ${v}`, `Tap again to destroy version ${v} for good`, "destructive wide", async () => {
+        try {
+          await call("POST", kvVersionsPath(mount, path, "destroy"), { body: { versions: [v] } });
+          void render();
+        } catch (error) {
+          status.replaceChildren(errorBox(message(error)));
+        }
+      }),
+    );
   }
 
   const meta = [
-    secret.version !== undefined ? `Version ${secret.version}` : null,
+    v !== undefined ? `Version ${v}` : null,
     secret.createdTime ? `Updated ${new Date(secret.createdTime).toLocaleString()}` : null,
   ].filter(Boolean);
 
@@ -755,21 +917,183 @@ async function renderSecret(mount: Mount, path: string) {
       "main",
       {},
       meta.length > 0 ? h("p", { className: "muted" }, meta.join(" · ")) : null,
-      secret.deleted
-        ? h("p", { className: "muted center" }, "The latest version of this secret is deleted.")
-        : entries.length > 0
-          ? list
-          : h("p", { className: "muted center" }, "This secret has no keys."),
-      restore,
-      h(
-        "button",
-        { className: "secondary wide", onclick: () => push({ kind: "edit", mount, path, secret }) },
-        secret.deleted ? "Write a new version" : "Edit",
-      ),
-      h("button", { className: "destructive-soft wide", onclick: () => push({ kind: "delete", mount, path, secret }) }, "Delete…"),
-      restoreStatus,
+      secret.destroyed
+        ? h("p", { className: "muted center" }, `Version ${v} is destroyed; its data is gone.`)
+        : secret.deleted
+          ? h("p", { className: "muted center" }, version === undefined ? "The latest version of this secret is deleted." : `Version ${v} is deleted.`)
+          : entries.length > 0
+            ? list
+            : h("p", { className: "muted center" }, "This secret has no keys."),
+      ...actions,
+      status,
     ),
   );
+}
+
+/**
+ * Shares data through response wrapping: the server keeps a copy behind a single-use
+ * token that expires, which can be sent to someone who unwraps it once (Tools › Unwrap).
+ */
+function shareButton(values: Record<string, unknown>, status: HTMLElement) {
+  const box = h("section", { className: "card wide" });
+  const ttl = h(
+    "select",
+    {},
+    h("option", { value: "15m", textContent: "15 minutes" }),
+    h("option", { value: "1h", textContent: "1 hour", selected: true }),
+    h("option", { value: "24h", textContent: "1 day" }),
+    h("option", { value: "168h", textContent: "7 days" }),
+  );
+  const create = h("button", { type: "button", className: "primary" }, "Create wrapping token");
+  const result = h("div", { className: "stack" });
+  create.onclick = () =>
+    void attempt(create, "Wrapping…", status, async () => {
+      const reply = await call("POST", "sys/wrapping/wrap", { body: values, wrapTtl: ttl.value });
+      const info = reply.wrap_info as { token?: string; expiration?: string } | undefined;
+      if (!info?.token) throw new Error("The server did not return a wrapping token.");
+      result.replaceChildren(
+        secretOutput("Wrapping token", info.token, info.expiration ? `Works once, until ${new Date(info.expiration).toLocaleString()}.` : "Works once."),
+      );
+    });
+  box.append(
+    h("div", { className: "token-name" }, "Share with a wrapping token"),
+    h(
+      "p",
+      { className: "muted plain" },
+      "Creates a single-use token for a copy of these values. Whoever unwraps it first (Tools › Unwrap, or bao unwrap) gets them; after that, or when it expires, it's useless.",
+    ),
+    field("Expires after", ttl),
+    create,
+    result,
+  );
+  const open = h("button", { className: "secondary wide" }, "Share…");
+  open.onclick = () => open.replaceWith(box);
+  return open;
+}
+
+/** Shows a value the server returned once, such as a new token, with Copy. */
+function secretOutput(label: string, value: string, note?: string) {
+  const copy = h("button", { className: "link", type: "button" }, "Copy");
+  copy.onclick = async () => {
+    await copyText(value);
+    copy.textContent = "Copied";
+    setTimeout(() => (copy.textContent = "Copy"), 1500);
+  };
+  return h(
+    "div",
+    { className: "output" },
+    h("div", { className: "value-head" }, h("span", { className: "title" }, label), copy),
+    h("code", { className: "value" }, value),
+    note ? h("span", { className: "hint" }, note) : null,
+  );
+}
+
+async function renderVersions(mount: Mount, path: string) {
+  const name = path.split("/").at(-1)!;
+  const subtitle = joinPath(mount.path, path);
+  show(header("History", subtitle, back), h("main", {}, loading()));
+  const metadata = parseMetadata(await call("GET", kvPath(mount, path, "list")));
+  const list = h("ul", { className: "list" });
+  for (const info of metadata.versions) {
+    const current = info.version === metadata.currentVersion;
+    const state = info.destroyed ? "destroyed" : info.deleted ? "deleted" : current ? "current" : "";
+    const when = info.createdTime ? new Date(info.createdTime).toLocaleString() : "";
+    list.append(
+      row(info.destroyed ? "✖︎" : info.deleted ? "🗑" : "🔑", `Version ${info.version}`, [when, state].filter(Boolean).join(" · "), () =>
+        // The current version opens like the secret itself, so the history doesn't nest.
+        current ? back() : push({ kind: "secret", mount, path, version: info.version }),
+      ),
+    );
+  }
+  const count = metadata.versions.length;
+  show(
+    header("History", subtitle, back),
+    h(
+      "main",
+      {},
+      h(
+        "p",
+        { className: "muted" },
+        `${name} has ${count} version${count === 1 ? "" : "s"}${metadata.maxVersions ? `; it keeps the newest ${metadata.maxVersions}` : ""}.`,
+      ),
+      filterable(list, 12),
+    ),
+  );
+}
+
+/** KV v2 settings of one secret: how many versions to keep, check-and-set, auto-delete and custom metadata. */
+async function renderMetadata(mount: Mount, path: string) {
+  const subtitle = joinPath(mount.path, path);
+  show(header("Secret settings", subtitle, back), h("main", {}, loading()));
+  const metadata = parseMetadata(await call("GET", kvPath(mount, path, "list")));
+
+  const maxVersions = textInput({ inputMode: "numeric", value: String(metadata.maxVersions), placeholder: "0" });
+  const deleteAfter = textInput({
+    value: formatDuration(metadata.deleteVersionAfter) === "Never" ? "" : metadata.deleteVersionAfter,
+    placeholder: "Never, or such as 720h",
+  });
+  const cas = h("input", { type: "checkbox", checked: metadata.casRequired });
+  cas.setAttribute("switch", "");
+  const rows = h("ul", { className: "list editor" });
+  const addRow = (key: string, value: string) => {
+    const k = textInput({ className: "key", placeholder: "key", value: key });
+    const val = textInput({ placeholder: "value", value });
+    const remove = h("button", { type: "button", className: "link danger" }, "Remove");
+    const item = h("li", { className: "field-row" }, h("div", { className: "value-head" }, k, remove), val);
+    remove.onclick = () => item.remove();
+    (item as HTMLLIElement & { pair: () => [string, string] }).pair = () => [k.value.trim(), val.value];
+    rows.append(item);
+    return k;
+  };
+  for (const [key, value] of Object.entries(metadata.customMetadata)) addRow(key, value);
+
+  const status = h("div");
+  const save = h("button", { type: "submit", className: "primary" }, "Save");
+  const form = h(
+    "form",
+    { className: "stack", noValidate: true },
+    h(
+      "section",
+      { className: "card" },
+      field("Versions to keep", maxVersions, "0 uses the engine's setting."),
+      field("Delete versions after", deleteAfter, "A duration such as 720h. Empty never deletes."),
+      h(
+        "label",
+        { className: "toggle" },
+        h(
+          "span",
+          { className: "text" },
+          h("span", { className: "title" }, "Require check-and-set"),
+          h("span", { className: "detail" }, "Writes must name the version they replace."),
+        ),
+        cas,
+      ),
+    ),
+    h("h2", {}, "Custom metadata"),
+    rows,
+    h("button", { type: "button", className: "secondary", onclick: () => addRow("", "").focus() }, "Add metadata"),
+    status,
+    save,
+  );
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(save, "Saving…", status, async () => {
+      const max = Number(maxVersions.value.trim() || "0");
+      if (!Number.isInteger(max) || max < 0) throw new Error("Versions to keep must be a whole number.");
+      const custom: Record<string, string> = {};
+      for (const item of rows.children) {
+        const [key, value] = (item as HTMLLIElement & { pair: () => [string, string] }).pair();
+        if (key === "" && value === "") continue;
+        if (key === "") throw new Error("Every metadata value needs a key.");
+        custom[key] = value;
+      }
+      await call("POST", kvPath(mount, path, "list"), {
+        body: { max_versions: max, cas_required: cas.checked, delete_version_after: deleteAfter.value.trim() || "0s", custom_metadata: custom },
+      });
+      back();
+    });
+  };
+  show(header("Secret settings", subtitle, back), h("main", {}, form));
 }
 
 /** Asks before deleting, and says plainly what can and can't be undone. */
@@ -865,10 +1189,15 @@ function renderEditor(mount: Mount, path: string, secret?: Secret) {
     };
     value.oninput = grow;
     const remove = h("button", { type: "button", className: "link danger" }, "Remove");
+    const generate = h("button", { type: "button", className: "link" }, "Generate");
+    generate.onclick = () => {
+      value.value = generatePassword();
+      grow();
+    };
     const item = h(
       "li",
       { className: "field-row" },
-      h("div", { className: "value-head" }, key, remove),
+      h("div", { className: "value-head" }, key, h("span", { className: "actions" }, field.json ? null : generate, remove)),
       value,
       field.json ? h("span", { className: "detail" }, "JSON") : null,
     );
@@ -940,6 +1269,595 @@ function renderEditor(mount: Mount, path: string, secret?: Secret) {
     ),
   );
   if (creating) name.focus();
+}
+
+// ---------------------------------------------------------------- secret engines
+
+/** A secret engine's settings: description, lease TTLs, KV v2 defaults, and disabling it. */
+async function renderEngine(mount: Mount) {
+  const name = mount.path.replace(/\/$/, "");
+  show(header(mount.path, engineName(mount), back), h("main", {}, loading()));
+  const kv2 = isBrowsable(mount) && mount.type !== "cubbyhole" && mount.version === 2;
+  const [tune, config] = await Promise.all([
+    call("GET", joinPath("sys/mounts", name, "tune")).then(
+      (json) => (json.data ?? json) as { description?: string; default_lease_ttl?: number; max_lease_ttl?: number },
+      () => null,
+    ),
+    kv2
+      ? call("GET", joinPath(mount.path, "config")).then(
+          (json) => (json.data ?? {}) as { max_versions?: number; cas_required?: boolean; delete_version_after?: string },
+          () => null,
+        )
+      : Promise.resolve(null),
+  ]);
+
+  const status = h("div");
+  const description = textInput({ value: tune?.description ?? mount.description });
+  const save = h("button", { type: "submit", className: "primary" }, "Save");
+  const general = h(
+    "form",
+    { className: "card", noValidate: true },
+    h("div", { className: "muted" }, `Type: ${mount.type ?? "kv"}${mount.accessor ? ` · ${mount.accessor}` : ""}`),
+    tune
+      ? h(
+          "div",
+          { className: "muted" },
+          `Lease TTL: ${tune.default_lease_ttl ? formatTtl(tune.default_lease_ttl) : "system default"}, max ${tune.max_lease_ttl ? formatTtl(tune.max_lease_ttl) : "system default"}`,
+        )
+      : null,
+    field("Description", description),
+    save,
+  );
+  general.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(save, "Saving…", status, async () => {
+      await call("POST", joinPath("sys/mounts", name, "tune"), { body: { description: description.value.trim() } });
+      mount.description = description.value.trim();
+      back();
+    });
+  };
+
+  let kvForm: HTMLFormElement | null = null;
+  if (kv2 && config) {
+    const maxVersions = textInput({ inputMode: "numeric", value: String(config.max_versions ?? 0) });
+    const deleteAfter = textInput({
+      value: formatDuration(config.delete_version_after ?? "0s") === "Never" ? "" : (config.delete_version_after ?? ""),
+      placeholder: "Never, or such as 720h",
+    });
+    const cas = h("input", { type: "checkbox", checked: config.cas_required === true });
+    cas.setAttribute("switch", "");
+    const saveKv = h("button", { type: "submit", className: "primary" }, "Save KV settings");
+    kvForm = h(
+      "form",
+      { className: "card", noValidate: true },
+      field("Versions to keep per secret", maxVersions, "0 keeps 10."),
+      field("Delete versions after", deleteAfter, "A duration such as 720h. Empty never deletes."),
+      h(
+        "label",
+        { className: "toggle" },
+        h("span", { className: "text" }, h("span", { className: "title" }, "Require check-and-set"), h("span", { className: "detail" }, "For every secret in this engine.")),
+        cas,
+      ),
+      saveKv,
+    );
+    kvForm.onsubmit = (event) => {
+      event.preventDefault();
+      void attempt(saveKv, "Saving…", status, async () => {
+        const max = Number(maxVersions.value.trim() || "0");
+        if (!Number.isInteger(max) || max < 0) throw new Error("Versions to keep must be a whole number.");
+        await call("POST", joinPath(mount.path, "config"), {
+          body: { max_versions: max, cas_required: cas.checked, delete_version_after: deleteAfter.value.trim() || "0s" },
+        });
+        status.replaceChildren(h("p", { className: "muted" }, "Saved."));
+      });
+    };
+  }
+
+  // Disabling deletes every secret in the engine, so it needs the path typed.
+  const confirm = textInput({ placeholder: name });
+  const disable = h("button", { type: "button", className: "destructive", disabled: true }, "Disable engine");
+  confirm.oninput = () => (disable.disabled = confirm.value.trim() !== name);
+  disable.onclick = () =>
+    void attempt(disable, "Disabling…", status, async () => {
+      await call("DELETE", joinPath("sys/mounts", name));
+      stack = [{ kind: "mounts" }];
+      void render();
+    });
+  const danger =
+    mount.type === "cubbyhole"
+      ? null
+      : h(
+          "section",
+          { className: "card" },
+          h("div", { className: "token-name" }, "Disable this engine"),
+          h("p", { className: "muted plain" }, `Removes ${mount.path} and deletes everything stored in it, for good.`),
+          field(`Type “${name}” to confirm`, confirm),
+          disable,
+        );
+
+  show(
+    header(mount.path, engineName(mount), back),
+    h(
+      "main",
+      { className: "stack" },
+      isBrowsable(mount) ? null : h("p", { className: "muted" }, `The app can't open ${mount.type} engines yet, but you can change their settings here.`),
+      general,
+      kvForm ? h("h2", {}, "KV version 2") : null,
+      kvForm,
+      status,
+      danger,
+    ),
+  );
+}
+
+const ENGINE_TYPES: [string, string][] = [
+  ["kv2", "KV version 2"],
+  ["kv1", "KV version 1"],
+  ["transit", "Transit (encryption as a service)"],
+  ["totp", "TOTP"],
+  ["pki", "PKI (certificates)"],
+  ["ssh", "SSH"],
+  ["database", "Database"],
+  ["other", "Other type…"],
+];
+
+function renderNewEngine(initialPath = "") {
+  const type = h("select", {}, ...ENGINE_TYPES.map(([value, label]) => h("option", { value, textContent: label })));
+  const other = textInput({ placeholder: "such as rabbitmq" });
+  const otherField = field("Engine type", other);
+  const path = textInput({ placeholder: "secret", value: initialPath });
+  const description = textInput({ placeholder: "Optional" });
+  const maxVersions = textInput({ inputMode: "numeric", placeholder: "10" });
+  const maxField = field("Versions to keep per secret", maxVersions, "Empty keeps 10.");
+  const sync = () => {
+    otherField.hidden = type.value !== "other";
+    maxField.hidden = type.value !== "kv2";
+    if (!path.value || ENGINE_TYPES.some(([value]) => path.dataset.auto === value)) {
+      path.value = type.value === "kv2" || type.value === "kv1" || type.value === "other" ? "" : type.value;
+      path.dataset.auto = type.value;
+    }
+  };
+  type.onchange = sync;
+  path.oninput = () => delete path.dataset.auto;
+  sync();
+
+  const status = h("div");
+  const create = h("button", { type: "submit", className: "primary" }, "Enable");
+  const form = h(
+    "form",
+    { className: "card", noValidate: true },
+    field("Type", type),
+    otherField,
+    field("Path", path, "Where it is mounted, such as team/secrets."),
+    field("Description", description),
+    maxField,
+    status,
+    create,
+  );
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(create, "Enabling…", status, async () => {
+      const at = path.value.trim().replace(/^\/+|\/+$/g, "");
+      if (!at) throw new Error("Enter a path.");
+      const kv = type.value === "kv2" || type.value === "kv1";
+      const engine = kv ? "kv" : type.value === "other" ? other.value.trim() : type.value;
+      if (!engine) throw new Error("Enter the engine type.");
+      await call("POST", joinPath("sys/mounts", at), {
+        body: { type: engine, description: description.value.trim(), ...(kv ? { options: { version: type.value === "kv2" ? "2" : "1" } } : {}) },
+      }).catch((error: unknown) => {
+        if (/permission denied/i.test(message(error))) throw new Error("Your token isn't allowed to enable engines (it needs update on sys/mounts).");
+        throw error;
+      });
+      const max = maxVersions.value.trim();
+      if (type.value === "kv2" && max) {
+        await call("POST", joinPath(at, "config"), { body: { max_versions: Number(max) } }).catch(() => {});
+      }
+      const mount: Mount = { path: `${at}/`, version: type.value === "kv2" ? 2 : 1, description: description.value.trim(), type: engine };
+      stack.pop();
+      push(isBrowsable(mount) ? { kind: "folder", mount, path: "" } : { kind: "engine", mount });
+    });
+  };
+  show(header("Enable engine", session!.address.replace(/^https?:\/\//, ""), back), h("main", {}, form));
+}
+
+// ---------------------------------------------------------------- policies
+
+async function renderPolicies() {
+  show(header("Policies", undefined, back), h("main", {}, loading()));
+  const keys = parseKeys(await call("GET", "sys/policies/acl", { query: { list: "true" } }));
+  const list = h("ul", { className: "list" });
+  for (const name of keys) list.append(row("📜", name, name === "root" ? "Can do everything; can't be changed" : "", () => push({ kind: "policy", name })));
+  show(
+    header("Policies", undefined, back),
+    h(
+      "main",
+      {},
+      keys.length > 0 ? filterable(list) : h("p", { className: "muted center" }, "No policies."),
+      h("button", { className: "secondary wide", onclick: () => push({ kind: "policy" }) }, "New policy"),
+    ),
+  );
+}
+
+const POLICY_TEMPLATE = `path "secret/data/example/*" {
+  capabilities = ["create", "read", "update", "delete", "list"]
+}
+`;
+
+async function renderPolicy(name?: string) {
+  const creating = name === undefined;
+  const title = creating ? "New policy" : name;
+  show(header(title, "ACL policy", back), h("main", {}, loading()));
+  const text = creating ? POLICY_TEMPLATE : String(((await call("GET", joinPath("sys/policies/acl", name))).data as { policy?: string })?.policy ?? "");
+
+  const nameInput = textInput({ placeholder: "team-read" });
+  const editor = h("textarea", { className: "policy", value: text, spellcheck: false, autocapitalize: "off", rows: 14 });
+  editor.setAttribute("autocorrect", "off");
+  const readOnly = name === "root";
+  editor.readOnly = readOnly;
+  const status = h("div");
+  const save = h("button", { type: "submit", className: "primary" }, creating ? "Create" : "Save");
+  const form = h(
+    "form",
+    { className: "stack", noValidate: true },
+    creating ? h("label", { className: "card" }, h("span", {}, "Name"), nameInput) : null,
+    editor,
+    status,
+    readOnly ? null : save,
+  );
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(save, "Saving…", status, async () => {
+      const target = creating ? nameInput.value.trim().toLowerCase() : name;
+      if (!target) throw new Error("Enter a name for the policy.");
+      if (creating) {
+        const exists = await call("GET", joinPath("sys/policies/acl", target)).then(
+          () => true,
+          (error: unknown) => {
+            if (error instanceof BaoError && error.status === 404) return false;
+            throw error;
+          },
+        );
+        if (exists) throw new Error(`There already is a policy named ${target}.`);
+      }
+      await call("PUT", joinPath("sys/policies/acl", target), { body: { policy: editor.value } });
+      // A new policy opens as itself; a saved edit goes back to the list.
+      stack.pop();
+      if (creating) stack.push({ kind: "policy", name: target });
+      void render();
+    });
+  };
+
+  const remove =
+    creating || name === "root" || name === "default"
+      ? null
+      : confirmButton(`Delete ${name}`, `Tap again to delete ${name}`, "destructive-soft wide", async () => {
+          try {
+            await call("DELETE", joinPath("sys/policies/acl", name));
+            back();
+          } catch (error) {
+            status.replaceChildren(errorBox(message(error)));
+          }
+        });
+
+  show(
+    header(title, "ACL policy", back),
+    h(
+      "main",
+      {},
+      readOnly ? h("p", { className: "muted" }, "The root policy can do everything and can't be changed.") : null,
+      name === "default" ? h("p", { className: "muted" }, "Every token gets the default policy. It can be edited but not deleted.") : null,
+      form,
+      remove,
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- tools
+
+function renderTools() {
+
+  // Unwrap: read what someone shared with a wrapping token. The token itself is the credential.
+  const unwrapToken = textInput({ placeholder: "Wrapping token" });
+  const unwrapResult = h("div", { className: "stack" });
+  const unwrap = h("button", { type: "submit", className: "primary" }, "Unwrap");
+  const lookup = h("button", { type: "button", className: "secondary" }, "Look up without using it");
+  const unwrapFormStatus = h("div");
+  const unwrapForm = h(
+    "form",
+    { className: "card", noValidate: true },
+    h("div", { className: "token-name" }, "Unwrap"),
+    h("p", { className: "muted plain" }, "Reads the data behind a wrapping token. A token works once; Look up shows where it came from without using it."),
+    unwrapToken,
+    unwrap,
+    lookup,
+    unwrapFormStatus,
+    unwrapResult,
+  );
+  unwrapForm.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(unwrap, "Unwrapping…", unwrapFormStatus, async () => {
+      const token = unwrapToken.value.trim();
+      if (!token) throw new Error("Paste a wrapping token.");
+      const reply = await send("POST", session!.address, "sys/wrapping/unwrap", { token, namespace: session!.namespace });
+      const data = (reply.data ?? (reply.auth as { client_token?: string } | undefined)) as Record<string, unknown> | undefined;
+      unwrapResult.replaceChildren(...Object.entries(data ?? {}).map(([key, value]) => secretOutput(key, formatValue(value))));
+      if (!data || Object.keys(data).length === 0) unwrapResult.replaceChildren(h("p", { className: "muted plain" }, "The token held no data."));
+    });
+  };
+  lookup.onclick = () =>
+    void attempt(lookup, "Looking up…", unwrapFormStatus, async () => {
+      const token = unwrapToken.value.trim();
+      if (!token) throw new Error("Paste a wrapping token.");
+      const info = (await call("POST", "sys/wrapping/lookup", { body: { token } })).data as
+        | { creation_path?: string; creation_time?: string; creation_ttl?: number }
+        | undefined;
+      unwrapResult.replaceChildren(
+        h(
+          "p",
+          { className: "muted plain" },
+          `Created by ${info?.creation_path || "unknown"} at ${info?.creation_time ? new Date(info.creation_time).toLocaleString() : "unknown"}, valid for ${formatTtl(info?.creation_ttl ?? 0)}.`,
+        ),
+      );
+    });
+
+  // Wrap: share any key/value data without storing it in a KV engine.
+  const wrapKey = textInput({ placeholder: "key", value: "value" });
+  const wrapValue = h("textarea", { placeholder: "What to share", rows: 3, spellcheck: false, autocapitalize: "off" });
+  const wrapTtl = h(
+    "select",
+    {},
+    h("option", { value: "15m", textContent: "15 minutes" }),
+    h("option", { value: "1h", textContent: "1 hour", selected: true }),
+    h("option", { value: "24h", textContent: "1 day" }),
+    h("option", { value: "168h", textContent: "7 days" }),
+  );
+  const wrapResult = h("div", { className: "stack" });
+  const wrap = h("button", { type: "submit", className: "primary" }, "Wrap");
+  const wrapFormStatus = h("div");
+  const wrapForm = h(
+    "form",
+    { className: "card", noValidate: true },
+    h("div", { className: "token-name" }, "Wrap"),
+    h("p", { className: "muted plain" }, "Turns a value into a single-use token you can send to someone."),
+    field("Key", wrapKey),
+    field("Value", wrapValue),
+    field("Expires after", wrapTtl),
+    wrap,
+    wrapFormStatus,
+    wrapResult,
+  );
+  wrapForm.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(wrap, "Wrapping…", wrapFormStatus, async () => {
+      if (!wrapKey.value.trim()) throw new Error("Enter a key.");
+      const reply = await call("POST", "sys/wrapping/wrap", { body: { [wrapKey.value.trim()]: wrapValue.value }, wrapTtl: wrapTtl.value });
+      const info = reply.wrap_info as { token?: string; expiration?: string } | undefined;
+      if (!info?.token) throw new Error("The server did not return a wrapping token.");
+      wrapResult.replaceChildren(secretOutput("Wrapping token", info.token, info.expiration ? `Works once, until ${new Date(info.expiration).toLocaleString()}.` : undefined));
+    });
+  };
+
+  // Random bytes from the server's entropy source, and a local password generator.
+  const bytes = textInput({ inputMode: "numeric", value: "32" });
+  const format = h("select", {}, h("option", { value: "base64", textContent: "Base64" }), h("option", { value: "hex", textContent: "Hex" }));
+  const randomResult = h("div", { className: "stack" });
+  const random = h("button", { type: "submit", className: "primary" }, "Generate random bytes");
+  const password = h("button", { type: "button", className: "secondary" }, "Generate a password");
+  const randomFormStatus = h("div");
+  const randomForm = h(
+    "form",
+    { className: "card", noValidate: true },
+    h("div", { className: "token-name" }, "Random"),
+    h("div", { className: "row-fields" }, bytes, format),
+    random,
+    password,
+    randomFormStatus,
+    randomResult,
+  );
+  randomForm.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(random, "Generating…", randomFormStatus, async () => {
+      const count = Number(bytes.value.trim());
+      if (!Number.isInteger(count) || count < 1 || count > 1024) throw new Error("Choose between 1 and 1024 bytes.");
+      const reply = await call("POST", joinPath("sys/tools/random", String(count)), { body: { format: format.value } });
+      randomResult.replaceChildren(secretOutput("Random bytes", String((reply.data as { random_bytes?: string })?.random_bytes ?? "")));
+    });
+  };
+  password.onclick = () => randomResult.replaceChildren(secretOutput("Password", generatePassword(), "Made on this device, 32 characters."));
+
+  // Hash: SHA-2 digests through the server.
+  const hashInput = h("textarea", { placeholder: "Text to hash", rows: 2, spellcheck: false, autocapitalize: "off" });
+  const algorithm = h(
+    "select",
+    {},
+    ...["sha2-256", "sha2-384", "sha2-512", "sha3-256"].map((value) => h("option", { value, textContent: value.toUpperCase() })),
+  );
+  const hashFormat = h("select", {}, h("option", { value: "hex", textContent: "Hex" }), h("option", { value: "base64", textContent: "Base64" }));
+  const hashResult = h("div", { className: "stack" });
+  const hash = h("button", { type: "submit", className: "primary" }, "Hash");
+  const hashFormStatus = h("div");
+  const hashForm = h(
+    "form",
+    { className: "card", noValidate: true },
+    h("div", { className: "token-name" }, "Hash"),
+    hashInput,
+    h("div", { className: "row-fields" }, algorithm, hashFormat),
+    hash,
+    hashFormStatus,
+    hashResult,
+  );
+  hashForm.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(hash, "Hashing…", hashFormStatus, async () => {
+      const input = btoa(String.fromCharCode(...new TextEncoder().encode(hashInput.value)));
+      const reply = await call("POST", joinPath("sys/tools/hash", algorithm.value), { body: { input, format: hashFormat.value } });
+      hashResult.replaceChildren(secretOutput("Digest", String((reply.data as { sum?: string })?.sum ?? "")));
+    });
+  };
+
+  show(header("Tools", undefined, back), h("main", { className: "stack" }, unwrapForm, wrapForm, randomForm, hashForm));
+}
+
+// ---------------------------------------------------------------- token and account
+
+async function renderAccount() {
+  show(header("Token & account", undefined, back), h("main", {}, loading()));
+  const [lookup, mounts] = await Promise.all([
+    call("GET", "auth/token/lookup-self"),
+    call("GET", "sys/internal/ui/mounts").catch(() => ({}) as Record<string, unknown>),
+  ]);
+  const info = (lookup.data ?? {}) as {
+    display_name?: string;
+    accessor?: string;
+    policies?: string[];
+    ttl?: number;
+    renewable?: boolean;
+    type?: string;
+    path?: string;
+    entity_id?: string;
+    issue_time?: string;
+    expire_time?: string | null;
+    num_uses?: number;
+    meta?: Record<string, string> | null;
+  };
+  const auth = ((mounts as { data?: { auth?: Record<string, { type?: string }> } }).data?.auth ?? {}) as Record<string, { type?: string }>;
+  const login = loginFromTokenPath(info.path ?? "");
+  const userpass = login && auth[`${login.mount}/`]?.type === "userpass" ? login : null;
+  const status = h("div");
+
+  const details = h(
+    "section",
+    { className: "card token" },
+    h("div", { className: "token-name" }, info.display_name || "token"),
+    ...[
+      ["Policies", (info.policies ?? []).join(", ") || "none"],
+      ["Expires", typeof info.ttl === "number" ? `${formatTtl(info.ttl)}${info.expire_time ? ` (${new Date(info.expire_time).toLocaleString()})` : ""}` : "unknown"],
+      ["Renewable", info.renewable ? "yes" : "no"],
+      ["Type", info.type ?? "service"],
+      ["Created by", info.path ?? ""],
+      ["Issued", info.issue_time ? new Date(info.issue_time).toLocaleString() : ""],
+      ["Uses left", info.num_uses ? String(info.num_uses) : ""],
+      ["Accessor", info.accessor ?? ""],
+      ["Entity", info.entity_id ?? ""],
+    ]
+      .filter(([, value]) => value !== "")
+      .map(([label, value]) => h("div", { className: "muted" }, `${label}: ${value}`)),
+  );
+
+  const renew = h("button", { type: "button", className: "secondary wide" }, "Renew token");
+  renew.disabled = !info.renewable;
+  renew.onclick = () =>
+    void attempt(renew, "Renewing…", status, async () => {
+      await call("POST", "auth/token/renew-self", { body: { increment: "8760h" } });
+      void render();
+    });
+
+  const copyAccessor = info.accessor
+    ? h(
+        "button",
+        {
+          type: "button",
+          className: "secondary wide",
+          onclick: () => void copyText(info.accessor!),
+        },
+        "Copy accessor",
+      )
+    : null;
+
+  // Child tokens: what `bao token create` does, limited to this token's own policies.
+  const policies = h("div", { className: "chips" });
+  for (const policy of info.policies ?? []) {
+    if (policy === "root") continue;
+    const box = h("input", { type: "checkbox", value: policy, checked: policy !== "default" });
+    policies.append(h("label", { className: "chip" }, box, h("span", {}, policy)));
+  }
+  const ttl = textInput({ placeholder: "such as 24h; empty uses the default" });
+  const displayName = textInput({ placeholder: "Optional" });
+  const uses = textInput({ inputMode: "numeric", placeholder: "Unlimited" });
+  const created = h("div", { className: "stack" });
+  const createStatus = h("div");
+  const create = h("button", { type: "submit", className: "primary" }, "Create token");
+  const createForm = h(
+    "form",
+    { className: "card", noValidate: true },
+    h("div", { className: "token-name" }, "Create a token"),
+    h("p", { className: "muted plain" }, "A child token of yours, such as for a script. It ends when yours is revoked."),
+    policies.children.length > 0 ? h("div", { className: "field-title" }, "Policies") : null,
+    policies.children.length > 0 ? policies : null,
+    field("Name", displayName),
+    field("Expires after", ttl),
+    field("Number of uses", uses),
+    create,
+    createStatus,
+    created,
+  );
+  createForm.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(create, "Creating…", createStatus, async () => {
+      const chosen = [...policies.querySelectorAll<HTMLInputElement>("input:checked")].map((box) => box.value);
+      const count = uses.value.trim() ? Number(uses.value.trim()) : 0;
+      if (!Number.isInteger(count) || count < 0) throw new Error("Number of uses must be a whole number.");
+      // Without policies a child would get all of this token's, so none chosen means only default.
+      const body: Record<string, unknown> = { num_uses: count, policies: chosen.length > 0 ? chosen : ["default"] };
+      if (ttl.value.trim()) body.ttl = ttl.value.trim();
+      if (displayName.value.trim()) body.display_name = displayName.value.trim();
+      const reply = await call("POST", "auth/token/create", { body });
+      const token = (reply.auth as { client_token?: string; lease_duration?: number } | undefined) ?? {};
+      if (!token.client_token) throw new Error("The server did not return a token.");
+      created.replaceChildren(secretOutput("New token", token.client_token, `Shown only now. Valid for ${formatTtl(token.lease_duration ?? 0)}.`));
+    });
+  };
+
+  // Changing the own password, for a userpass login. The policy must allow it.
+  let passwordForm: HTMLFormElement | null = null;
+  if (userpass) {
+    const password = h("input", { type: "password", autocomplete: "new-password", name: "new-password" });
+    const again = h("input", { type: "password", autocomplete: "new-password", name: "new-password-again" });
+    const change = h("button", { type: "submit", className: "primary" }, "Change password");
+    const passwordStatus = h("div");
+    passwordForm = h(
+      "form",
+      { className: "card", noValidate: true },
+      h("div", { className: "token-name" }, "Change password"),
+      h("p", { className: "muted plain" }, `For ${userpass.username} on auth/${userpass.mount}.`),
+      field("New password", password),
+      field("Repeat it", again),
+      passwordStatus,
+      change,
+    );
+    passwordForm.onsubmit = (event) => {
+      event.preventDefault();
+      void attempt(change, "Changing…", passwordStatus, async () => {
+        if (password.value.length < 8) throw new Error("Use at least 8 characters.");
+        if (password.value !== again.value) throw new Error("The passwords don't match.");
+        await call("POST", joinPath("auth", userpass.mount, "users", userpass.username, "password"), { body: { password: password.value } }).catch(
+          (error: unknown) => {
+            if (/permission denied/i.test(message(error))) {
+              throw new Error(`Your policies don't allow changing your password (update on auth/${userpass.mount}/users/${userpass.username}/password).`);
+            }
+            throw error;
+          },
+        );
+        password.value = again.value = "";
+        passwordStatus.replaceChildren(h("p", { className: "muted" }, "Password changed."));
+      });
+    };
+  }
+
+  show(
+    header("Token & account", undefined, back),
+    h(
+      "main",
+      { className: "stack" },
+      details,
+      renew,
+      copyAccessor,
+      status,
+      passwordForm,
+      createForm,
+      h("button", { type: "button", className: "destructive-soft wide", onclick: () => void signOut() }, "Sign out"),
+    ),
+  );
 }
 
 async function copyText(text: string) {

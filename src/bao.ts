@@ -8,6 +8,14 @@ export interface Mount {
   path: string;
   version: KvVersion;
   description: string;
+  /** The engine type, such as "kv", "cubbyhole" or "transit"; missing means "kv". */
+  type?: string;
+  accessor?: string;
+}
+
+/** Engines the app browses like KV: KV v1/v2, and cubbyhole, which works like KV v1. */
+export function isBrowsable(mount: Mount): boolean {
+  return mount.type === undefined || mount.type === "kv" || mount.type === "generic" || mount.type === "cubbyhole";
 }
 
 export interface Reply {
@@ -29,12 +37,13 @@ export function joinPath(...parts: string[]): string {
   return joined.replace(/\/{2,}/g, "/").replace(/^\//, "");
 }
 
-export function apiUrl(address: string, path: string, list = false): string {
+export function apiUrl(address: string, path: string, query: Record<string, string | number> = {}): string {
   const encoded = path
     .split("/")
     .map((segment) => encodeURIComponent(segment))
     .join("/");
-  return `${address}/v1/${encoded}${list ? "?list=true" : ""}`;
+  const search = new URLSearchParams(Object.entries(query).map(([key, value]) => [key, String(value)])).toString();
+  return `${address}/v1/${encoded}${search ? `?${search}` : ""}`;
 }
 
 /** API paths for listing a folder and reading a secret in a KV mount. */
@@ -55,6 +64,82 @@ export function kvDeletePath(mount: Mount, path: string, scope: "latest" | "all"
 
 export function kvUndeletePath(mount: Mount, path: string): string {
   return joinPath(mount.path, "undelete", path);
+}
+
+/** KV v2 paths that act on chosen versions: delete (soft), undelete and destroy. */
+export function kvVersionsPath(mount: Mount, path: string, action: "delete" | "undelete" | "destroy"): string {
+  return joinPath(mount.path, action, path);
+}
+
+export interface VersionInfo {
+  version: number;
+  createdTime: string;
+  deleted: boolean;
+  destroyed: boolean;
+}
+
+export interface Metadata {
+  currentVersion: number;
+  maxVersions: number;
+  casRequired: boolean;
+  deleteVersionAfter: string;
+  customMetadata: Record<string, string>;
+  /** Newest first. */
+  versions: VersionInfo[];
+}
+
+/** Reads a KV v2 metadata reply (the secret's history and settings). */
+export function parseMetadata(json: Record<string, unknown>): Metadata {
+  const data = isRecord(json.data) ? json.data : {};
+  const versions = isRecord(data.versions) ? data.versions : {};
+  const custom = isRecord(data.custom_metadata) ? data.custom_metadata : {};
+  return {
+    currentVersion: typeof data.current_version === "number" ? data.current_version : 0,
+    maxVersions: typeof data.max_versions === "number" ? data.max_versions : 0,
+    casRequired: data.cas_required === true,
+    deleteVersionAfter: typeof data.delete_version_after === "string" ? data.delete_version_after : "0s",
+    customMetadata: Object.fromEntries(Object.entries(custom).map(([key, value]) => [key, String(value)])),
+    versions: Object.entries(versions)
+      .filter(([key, value]) => /^\d+$/.test(key) && isRecord(value))
+      .map(([key, value]) => {
+        const info = value as Record<string, unknown>;
+        return {
+          version: Number(key),
+          createdTime: typeof info.created_time === "string" ? info.created_time : "",
+          deleted: typeof info.deletion_time === "string" && info.deletion_time !== "",
+          destroyed: info.destroyed === true,
+        };
+      })
+      .sort((a, b) => b.version - a.version),
+  };
+}
+
+/** "0s", "" and "0" mean never; the server accepts durations such as "720h" or "30d". */
+export function formatDuration(value: string): string {
+  return value === "" || /^0+[smhd]?$/.test(value) ? "Never" : value;
+}
+
+/**
+ * Where a password login's token came from, read from the token's path such as
+ * "auth/userpass/login/jakob", so the account screen can offer to change the password.
+ */
+export function loginFromTokenPath(path: string): { mount: string; username: string } | null {
+  const match = /^auth\/(.+)\/login\/([^/]+)$/.exec(path);
+  return match ? { mount: match[1]!, username: match[2]! } : null;
+}
+
+const PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_.!@#%+=";
+
+/** A random password from an unambiguous alphabet, without modulo bias. */
+export function generatePassword(length = 32, random: (bytes: Uint8Array) => Uint8Array = (b) => crypto.getRandomValues(b)): string {
+  const limit = 256 - (256 % PASSWORD_ALPHABET.length);
+  let out = "";
+  while (out.length < length) {
+    for (const byte of random(new Uint8Array(length * 2))) {
+      if (byte < limit && out.length < length) out += PASSWORD_ALPHABET[byte % PASSWORD_ALPHABET.length];
+    }
+  }
+  return out;
 }
 
 /**
@@ -166,19 +251,24 @@ export function parseReply(reply: Reply): Record<string, unknown> {
   return isRecord(json) ? json : {};
 }
 
-/** Reads the KV mounts from sys/internal/ui/mounts (or sys/mounts), sorted by path. */
+/**
+ * Reads the secret engines from sys/internal/ui/mounts (or sys/mounts), sorted by path.
+ * The system and identity mounts are left out: they are the server's own, not engines a person uses.
+ */
 export function parseMounts(json: Record<string, unknown>): Mount[] {
   const data = isRecord(json.data) ? json.data : json;
   const secret = isRecord(data.secret) ? data.secret : data;
   const mounts: Mount[] = [];
   for (const [path, value] of Object.entries(secret)) {
-    if (!isRecord(value) || !path.endsWith("/")) continue;
-    if (value.type !== "kv" && value.type !== "generic") continue;
+    if (!isRecord(value) || !path.endsWith("/") || typeof value.type !== "string") continue;
+    if (value.type === "system" || value.type === "identity") continue;
     const options = isRecord(value.options) ? value.options : {};
     mounts.push({
       path,
       version: options.version === "2" ? 2 : 1,
       description: typeof value.description === "string" ? value.description : "",
+      type: value.type,
+      accessor: typeof value.accessor === "string" ? value.accessor : undefined,
     });
   }
   return mounts.sort((a, b) => a.path.localeCompare(b.path));
@@ -200,7 +290,9 @@ export interface Secret {
   values: Record<string, unknown> | null;
   version?: number;
   createdTime?: string;
+  /** The version's data is gone: deleted versions can be restored, destroyed ones can't. */
   deleted: boolean;
+  destroyed?: boolean;
 }
 
 /** Reads a secret reply; for KV v2 a 404 that still has metadata is a deleted version, not a missing secret. */
@@ -227,6 +319,7 @@ export function parseSecret(json: Record<string, unknown>, version: KvVersion): 
     version: typeof metadata.version === "number" ? metadata.version : undefined,
     createdTime: typeof metadata.created_time === "string" ? metadata.created_time : undefined,
     deleted: values === null || (typeof metadata.deletion_time === "string" && metadata.deletion_time !== ""),
+    destroyed: metadata.destroyed === true,
   };
 }
 

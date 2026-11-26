@@ -477,3 +477,60 @@ main > .wide + .wide {
 .confirm-mount {
   margin-top: 16px;
 }
+
+.hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.output {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.output .title {
+  font-weight: 600;
+}
+
+textarea.policy {
+  font-size: 13px;
+  overflow: auto;
+  resize: vertical;
+  white-space: pre;
+  background: var(--card);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 16px;
+  background: var(--bg);
+  font-size: 14px;
+}
+
+.chip input {
+  width: auto;
+  padding: 0;
+}
+
+main.stack > .wide {
+  margin-top: 0;
+}
+
+.row .icon {
+  width: 28px;
+  flex-shrink: 0;
+  text-align: center;
+}

@@ -2,7 +2,7 @@
 
 An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vault) servers. It uses the same stack as Crow for iOS: a [Tauri 2](https://v2.tauri.app) shell that runs a small Vite + TypeScript web UI (`src/`) in WKWebView, with a Rust core (`src-tauri/`). The app is bundle ID `dev.j4k4.openbao`, team `5UY97HW88N`, and needs iOS 18 or later.
 
-## What it does (0.4)
+## What it does (0.5)
 
 - Connect to a server by address, with an optional namespace.
 - Sign in with a token, or with a username and password through a userpass or LDAP auth mount (the mount path can be changed). When the server enforces login MFA, such as TOTP, the app asks for the code.
@@ -17,7 +17,14 @@ An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vaul
 - Delete a secret (Delete… on a secret). On KV v2 you can delete only the latest version, which hides it and can be restored from the secret's screen, or delete all versions permanently, which needs the secret's name typed to confirm. On KV v1, which has no history, deleting is permanent and also needs the name typed.
 - Opening a path where nothing is mounted (for example through "Open a mount by path") says so and offers to create a KV mount there, after a confirmation. This needs a token allowed to update `sys/mounts`.
 
-Other secret engines and other auth methods (OIDC, AppRole, certificates) are not in this version.
+- Lists every secret engine the token can see. KV v1, KV v2 and cubbyhole open as folders; other engines (transit, PKI, …) show their settings. Enable a secret engine (KV v2, KV v1, transit, TOTP, PKI, SSH, database or another type) at a path with a description, change an engine's description and, for KV v2, its versions to keep, auto-delete and check-and-set, and disable an engine after typing its path.
+- KV v2 history: Version history lists every version with its state (current, deleted, destroyed). An older version can be opened, made the current one again (written as a new version), deleted, restored or destroyed (two taps). Secret settings edits a secret's versions to keep, auto-delete, check-and-set and custom metadata.
+- Share a secret, or any value under Tools, through response wrapping: the app returns a single-use wrapping token that expires. Tools also unwraps and looks up wrapping tokens, gets random bytes and SHA-2/SHA-3 hashes from the server, and generates passwords on the device (also in the secret editor, Generate).
+- Policies: list, read, create, edit and delete ACL policies (root is read-only, default can't be deleted).
+- Token & account: the token's details, renew it, copy its accessor, create a child token with chosen policies, TTL and number of uses, and change the own password after a userpass login (needs update on `auth/<mount>/users/<name>/password`).
+- Long lists have a filter field.
+
+Not in this version: using transit, PKI, TOTP or other non-KV engines, managing auth methods, entities and groups, leases, and OIDC, AppRole or certificate login.
 
 ## How it is built
 
@@ -27,7 +34,7 @@ Other secret engines and other auth methods (OIDC, AppRole, certificates) are no
 - `src-tauri/Info.ios.plist` adds `ITSAppUsesNonExemptEncryption: false` (TestFlight's export compliance question), the Face ID usage text and allows plain HTTP to local network addresses.
 - `src-tauri/gen/apple` is the Xcode project `tauri ios init` generated, committed so builds are reproducible. `app-icon.png` is the icon source: `bun run tauri icon app-icon.png`, then delete everything it adds under `src-tauri/icons` except `icon.png`, and remove the alpha channel the App Store refuses: `for f in src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/*.png; do magick "$f" -background '#14213d' -alpha remove -alpha off "PNG24:$f"; done`.
 
-To try the UI locally against a dev server: `bao server -dev -dev-root-token-id=root`, enable CORS (`bao write sys/config/cors enabled=true allowed_origins='*' allowed_headers='X-Vault-Request,X-Vault-Token,X-Vault-Namespace,Content-Type'`), then `bun run dev` and sign in to `http://127.0.0.1:8200` with the token `root`.
+To try the UI locally against a dev server: `bao server -dev -dev-root-token-id=root`, enable CORS (`bao write sys/config/cors enabled=true allowed_origins='*' allowed_headers='X-Vault-Request,X-Vault-Token,X-Vault-Namespace,X-Vault-Wrap-TTL,Content-Type'`), then `bun run dev` and sign in to `http://127.0.0.1:8200` with the token `root`.
 
 ## TestFlight
 

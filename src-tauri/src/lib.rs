@@ -17,6 +17,7 @@ async fn bao_request(
     token: Option<String>,
     namespace: Option<String>,
     body: Option<String>,
+    wrap_ttl: Option<String>,
 ) -> Result<Reply, String> {
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|error| error.to_string())?;
     let client = reqwest::Client::builder()
@@ -29,6 +30,10 @@ async fn bao_request(
     }
     if let Some(namespace) = namespace.filter(|namespace| !namespace.is_empty()) {
         request = request.header("X-Vault-Namespace", namespace);
+    }
+    // Asks the server to wrap the reply in a single-use token (response wrapping).
+    if let Some(ttl) = wrap_ttl.filter(|ttl| !ttl.is_empty()) {
+        request = request.header("X-Vault-Wrap-TTL", ttl);
     }
     if let Some(body) = body {
         request = request.header("Content-Type", "application/json").body(body);

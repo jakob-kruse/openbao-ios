@@ -2,12 +2,18 @@ import { describe, expect, test } from "bun:test";
 import {
   apiUrl,
   BaoError,
+  formatDuration,
   fromFields,
+  generatePassword,
+  isBrowsable,
   isMissingMount,
   kvDeletePath,
   kvPath,
   kvUndeletePath,
+  kvVersionsPath,
+  loginFromTokenPath,
   normalizeAddress,
+  parseMetadata,
   parseKeys,
   parseMounts,
   parseReply,
@@ -34,8 +40,9 @@ describe("addresses and paths", () => {
   });
 
   test("encodes each path segment but keeps the slashes", () => {
-    expect(apiUrl("https://bao", "secret/data/a b/c?d", false)).toBe("https://bao/v1/secret/data/a%20b/c%3Fd");
-    expect(apiUrl("https://bao", "secret/metadata/x/", true)).toBe("https://bao/v1/secret/metadata/x/?list=true");
+    expect(apiUrl("https://bao", "secret/data/a b/c?d")).toBe("https://bao/v1/secret/data/a%20b/c%3Fd");
+    expect(apiUrl("https://bao", "secret/metadata/x/", { list: "true" })).toBe("https://bao/v1/secret/metadata/x/?list=true");
+    expect(apiUrl("https://bao", "secret/data/x", { version: 2 })).toBe("https://bao/v1/secret/data/x?version=2");
   });
 });
 
@@ -55,20 +62,26 @@ describe("replies", () => {
     }
   });
 
-  test("keeps only KV mounts and reads their version", () => {
+  test("lists every secret engine but the server's own, and reads KV versions", () => {
     const mounts = parseMounts({
       data: {
         secret: {
-          "secret/": { type: "kv", options: { version: "2" }, description: "key/value secret storage" },
+          "secret/": { type: "kv", options: { version: "2" }, description: "key/value secret storage", accessor: "kv_1" },
           "cubbyhole/": { type: "cubbyhole" },
           "legacy/": { type: "kv", options: null },
+          "transit/": { type: "transit" },
+          "sys/": { type: "system" },
+          "identity/": { type: "identity" },
         },
       },
     });
-    expect(mounts.map((m) => [m.path, m.version])).toEqual([
-      ["legacy/", 1],
-      ["secret/", 2],
+    expect(mounts.map((m) => [m.path, m.type, m.version, isBrowsable(m)])).toEqual([
+      ["cubbyhole/", "cubbyhole", 1, true],
+      ["legacy/", "kv", 1, true],
+      ["secret/", "kv", 2, true],
+      ["transit/", "transit", 1, false],
     ]);
+    expect(mounts[2]!.accessor).toBe("kv_1");
   });
 
   test("lists folders before secrets", () => {
@@ -171,5 +184,70 @@ describe("missing mounts", () => {
       }
     })();
     expect(isMissingMount(plain)).toBe(false);
+  });
+});
+
+describe("versions and metadata", () => {
+  test("reads a secret's history newest first, with deleted and destroyed versions", () => {
+    const metadata = parseMetadata({
+      data: {
+        current_version: 10,
+        max_versions: 5,
+        cas_required: true,
+        delete_version_after: "720h0m0s",
+        custom_metadata: { owner: "jakob" },
+        versions: {
+          "2": { created_time: "2026-01-02T00:00:00Z", deletion_time: "", destroyed: true },
+          "10": { created_time: "2026-01-10T00:00:00Z", deletion_time: "2026-01-11T00:00:00Z", destroyed: false },
+          "9": { created_time: "2026-01-09T00:00:00Z", deletion_time: "", destroyed: false },
+        },
+      },
+    });
+    // Numeric order, not string order: 10 comes before 9.
+    expect(metadata.versions.map((v) => [v.version, v.deleted, v.destroyed])).toEqual([
+      [10, true, false],
+      [9, false, false],
+      [2, false, true],
+    ]);
+    expect(metadata).toMatchObject({ currentVersion: 10, maxVersions: 5, casRequired: true, customMetadata: { owner: "jakob" } });
+    expect(parseMetadata({ data: { custom_metadata: null } }).customMetadata).toEqual({});
+  });
+
+  test("acts on chosen versions through their own paths", () => {
+    const v2 = { path: "secret/", version: 2 as const, description: "" };
+    expect(kvVersionsPath(v2, "a/b", "destroy")).toBe("secret/destroy/a/b");
+    expect(kvVersionsPath(v2, "a/b", "delete")).toBe("secret/delete/a/b");
+  });
+
+  test("says Never for a zero duration only", () => {
+    expect(formatDuration("0s")).toBe("Never");
+    expect(formatDuration("")).toBe("Never");
+    expect(formatDuration("720h0m0s")).toBe("720h0m0s");
+    expect(formatDuration("10s")).toBe("10s");
+  });
+});
+
+describe("account", () => {
+  test("finds the login mount and username in a token's path", () => {
+    expect(loginFromTokenPath("auth/userpass/login/jakob")).toEqual({ mount: "userpass", username: "jakob" });
+    expect(loginFromTokenPath("auth/team/userpass/login/j.k")).toEqual({ mount: "team/userpass", username: "j.k" });
+    expect(loginFromTokenPath("auth/token/create")).toBeNull();
+    expect(loginFromTokenPath("auth/approle/login")).toBeNull();
+  });
+
+  test("generates passwords from the whole alphabet without bias", () => {
+    // Bytes at or above the cutoff (256 - 256 % 66 = 198) are skipped instead of wrapping around.
+    let call = 0;
+    const fake = (bytes: Uint8Array) => {
+      bytes.fill(call++ === 0 ? 250 : 0);
+      bytes[0] = 65;
+      return bytes;
+    };
+    const fixed = generatePassword(4, fake);
+    expect(fixed).toBe("==AA");
+    const real = generatePassword(64);
+    expect(real).toHaveLength(64);
+    expect(real).toMatch(/^[A-Za-z0-9\-_.!@#%+=]+$/);
+    expect(new Set(generatePassword(4000)).size).toBe(66);
   });
 });
