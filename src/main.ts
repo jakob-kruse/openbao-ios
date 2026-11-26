@@ -165,7 +165,13 @@ function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginM
     autocapitalize: "off",
     spellcheck: false,
   });
-  const mountPath = h("input", { name: "mount", autocapitalize: "off", spellcheck: false, value: previous?.mountPath ?? "" });
+  const mountPath = h("input", {
+    name: "mount",
+    autocomplete: "off",
+    autocapitalize: "off",
+    spellcheck: false,
+    value: previous?.mountPath ?? "",
+  });
   const username = h("input", {
     name: "username",
     autocomplete: "username",
@@ -178,8 +184,9 @@ function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginM
   const userFields = h(
     "div",
     { className: "fields" },
-    h("label", {}, h("span", {}, "Username"), username),
+    // The mount path comes first: iOS AutoFill puts the username into the text field right before the password.
     h("label", {}, h("span", {}, "Auth mount path"), mountPath),
+    h("label", {}, h("span", {}, "Username"), username),
   );
 
   const tabs = h("div", { className: "segmented", role: "tablist" });
@@ -247,6 +254,21 @@ function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginM
         const reply = await send("POST", base, joinPath("auth", mount, "login", form.username), {
           namespace: ns,
           body: { password: secret.value },
+        }).catch(async (error: unknown) => {
+          // OpenBao answers a login at a path without an auth mount with a bare 403.
+          if (!(error instanceof BaoError) || error.status !== 403) throw error;
+          const listed = await send("GET", base, "sys/internal/ui/mounts", { namespace: ns }).catch(() => ({}));
+          const auth = (listed as { data?: { auth?: Record<string, { type?: string }> } }).data?.auth ?? {};
+          const paths = Object.entries(auth)
+            .filter(([, value]) => value.type === method)
+            .map(([path]) => path.replace(/\/$/, ""));
+          if (paths.includes(mount.replace(/^\/+|\/+$/g, ""))) throw error;
+          throw new BaoError(
+            paths.length > 0
+              ? `There is no ${method} auth mount at "${mount}". This server has: ${paths.join(", ")}.`
+              : `There is no ${method} auth mount at "${mount}" (or the server doesn't list its auth mounts).`,
+            403,
+          );
         });
         const auth = reply.auth as { client_token?: string } | undefined;
         if (!auth?.client_token) throw new Error("The server did not return a token.");
