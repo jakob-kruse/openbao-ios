@@ -2,7 +2,7 @@
 
 An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vault) servers. It uses the same stack as Crow for iOS: a [Tauri 2](https://v2.tauri.app) shell that runs a small Vite + TypeScript web UI (`src/`) in WKWebView, with a Rust core (`src-tauri/`). The app is bundle ID `dev.j4k4.openbao`, team `5UY97HW88N`, and needs iOS 18 or later.
 
-## What it does (0.1)
+## What it does (0.2)
 
 - Connect to a server by address, with an optional namespace.
 - Sign in with a token, or with a username and password through a userpass or LDAP auth mount (the mount path can be changed). When the server enforces login MFA, such as TOTP, the app asks for the code.
@@ -11,7 +11,9 @@ An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vaul
 - Browse folders and read secrets. Values are masked until you tap Show, and Copy puts one on the clipboard. KV v2 shows the version and when it was written, and says when the latest version is deleted.
 - The session (address, namespace, token) is kept in the iOS Keychain, so the app stays signed in. Sign out deletes it and revokes tokens the app got from a password login; a pasted token stays valid. When the token expires or is revoked, the app asks to sign in again.
 
-It only reads. Writing secrets, other secret engines and other auth methods (OIDC, AppRole, certificates) are not in this version.
+- Create a secret in a folder (New secret; the name may contain folders, such as `db/password`) and edit a secret's keys and values (Edit). KV v2 writes use check-and-set: a new secret never replaces an existing one, and an edit fails instead of overwriting a version someone wrote after you opened the secret. On KV v1, which has no history, the app checks that a new name is free first, and saving an edit replaces the secret. Values that aren't strings (numbers, objects) are edited as JSON.
+
+Deleting secrets, other secret engines and other auth methods (OIDC, AppRole, certificates) are not in this version.
 
 ## How it is built
 

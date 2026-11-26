@@ -3,7 +3,9 @@ import {
   apiUrl,
   BaoError,
   formatTtl,
+  type Field,
   formatValue,
+  fromFields,
   joinPath,
   kvPath,
   type KvVersion,
@@ -14,6 +16,10 @@ import {
   parseReply,
   parseSecret,
   type Reply,
+  type Secret,
+  secretName,
+  toFields,
+  writeBody,
 } from "./bao";
 
 interface Session {
@@ -29,7 +35,9 @@ type LoginMethod = "token" | "userpass" | "ldap";
 type Screen =
   | { kind: "mounts" }
   | { kind: "folder"; mount: Mount; path: string }
-  | { kind: "secret"; mount: Mount; path: string };
+  | { kind: "secret"; mount: Mount; path: string }
+  /** Edits the secret at path, or creates a new one in the folder at path when secret is missing. */
+  | { kind: "edit"; mount: Mount; path: string; secret?: Secret };
 
 const native = "__TAURI_INTERNALS__" in window;
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -410,7 +418,8 @@ async function render() {
   try {
     if (screen.kind === "mounts") await renderMounts();
     else if (screen.kind === "folder") await renderFolder(screen.mount, screen.path);
-    else await renderSecret(screen.mount, screen.path);
+    else if (screen.kind === "secret") await renderSecret(screen.mount, screen.path);
+    else renderEditor(screen.mount, screen.path, screen.secret);
   } catch (error) {
     // OpenBao answers an expired or revoked token with a plain 403, like a missing policy;
     // only a failing lookup-self tells them apart.
@@ -545,7 +554,12 @@ async function renderFolder(mount: Mount, path: string) {
   }
   show(
     header(title, subtitle, back),
-    h("main", {}, keys.length > 0 ? list : h("p", { className: "muted center" }, "No secrets here.")),
+    h(
+      "main",
+      {},
+      keys.length > 0 ? list : h("p", { className: "muted center" }, "No secrets here."),
+      h("button", { className: "secondary wide", onclick: () => push({ kind: "edit", mount, path }) }, "New secret"),
+    ),
   );
 }
 
@@ -601,8 +615,111 @@ async function renderSecret(mount: Mount, path: string) {
         : entries.length > 0
           ? list
           : h("p", { className: "muted center" }, "This secret has no keys."),
+      h(
+        "button",
+        { className: "secondary wide", onclick: () => push({ kind: "edit", mount, path, secret }) },
+        secret.deleted ? "Write a new version" : "Edit",
+      ),
     ),
   );
+}
+
+function renderEditor(mount: Mount, path: string, secret?: Secret) {
+  const creating = secret === undefined;
+  const folder = creating ? path : "";
+  const title = creating ? "New secret" : `Edit ${path.split("/").at(-1)}`;
+  const subtitle = joinPath(mount.path, creating ? folder : path);
+
+  const name = h("input", { name: "name", placeholder: "db-password", autocomplete: "off", autocapitalize: "off", spellcheck: false });
+  name.setAttribute("autocorrect", "off");
+  const rows = h("ul", { className: "list editor" });
+
+  const addRow = (field: Field) => {
+    const key = h("input", { className: "key", placeholder: "key", value: field.key, autocomplete: "off", autocapitalize: "off", spellcheck: false });
+    key.setAttribute("autocorrect", "off");
+    const value = h("textarea", { className: "value", placeholder: field.json ? "JSON value" : "value", value: field.text, rows: 1, spellcheck: false, autocapitalize: "off" });
+    value.setAttribute("autocorrect", "off");
+    const grow = () => {
+      value.style.height = "auto";
+      value.style.height = `${value.scrollHeight}px`;
+    };
+    value.oninput = grow;
+    const remove = h("button", { type: "button", className: "link danger" }, "Remove");
+    const item = h(
+      "li",
+      { className: "field-row" },
+      h("div", { className: "value-head" }, key, remove),
+      value,
+      field.json ? h("span", { className: "detail" }, "JSON") : null,
+    );
+    remove.onclick = () => item.remove();
+    (item as HTMLLIElement & { field: () => Field }).field = () => ({ key: key.value, text: value.value, json: field.json });
+    rows.append(item);
+    requestAnimationFrame(grow);
+    return key;
+  };
+  const fields = creating ? [] : toFields(secret.values ?? {});
+  for (const field of fields.length > 0 ? fields : [{ key: "", text: "", json: false }]) addRow(field);
+
+  const status = h("div");
+  const save = h("button", { type: "submit", className: "primary" }, creating ? "Create" : "Save");
+  const form = h(
+    "form",
+    { className: "stack", noValidate: true },
+    creating ? h("label", { className: "card" }, h("span", {}, `Name (in ${subtitle.endsWith("/") ? subtitle : `${subtitle}/`})`), name) : null,
+    rows,
+    h("button", { type: "button", className: "secondary", onclick: () => addRow({ key: "", text: "", json: false }).focus() }, "Add key"),
+    status,
+    save,
+  );
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    status.replaceChildren();
+    try {
+      const target = creating ? joinPath(folder, secretName(name.value)) : path;
+      const values = fromFields([...rows.children].map((item) => (item as HTMLLIElement & { field: () => Field }).field()));
+      save.disabled = true;
+      save.textContent = "Saving…";
+      if (creating && mount.version === 1) {
+        // KV v1 has no check-and-set, so look first rather than overwrite an existing secret.
+        const exists = await call("GET", kvPath(mount, target, "read")).then(
+          () => true,
+          (error: unknown) => {
+            if (error instanceof BaoError && error.status === 404) return false;
+            throw error;
+          },
+        );
+        if (exists) throw new Error(`There already is a secret at ${joinPath(mount.path, target)}.`);
+      }
+      await call("POST", kvPath(mount, target, "write"), {
+        body: writeBody(mount, values, creating ? 0 : (secret.version ?? 0)),
+      }).catch((error: unknown) => {
+        if (creating && error instanceof BaoError && /check-and-set|Someone changed/i.test(error.message)) {
+          throw new Error(`There already is a secret at ${joinPath(mount.path, target)}.`);
+        }
+        throw error;
+      });
+      stack.pop();
+      if (creating) stack.push({ kind: "secret", mount, path: target });
+      void render();
+    } catch (error) {
+      status.replaceChildren(errorBox(message(error)));
+      save.disabled = false;
+      save.textContent = creating ? "Create" : "Save";
+    }
+  };
+
+  show(
+    header(title, subtitle, back),
+    h(
+      "main",
+      {},
+      !creating && mount.version === 2 ? h("p", { className: "muted" }, `Saving writes version ${(secret.version ?? 0) + 1}. Older versions stay available on the server.`) : null,
+      !creating && mount.version === 1 ? h("p", { className: "muted" }, "KV v1 keeps no history: saving replaces the secret.") : null,
+      form,
+    ),
+  );
+  if (creating) name.focus();
 }
 
 async function copyText(text: string) {

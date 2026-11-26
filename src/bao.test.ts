@@ -1,5 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { apiUrl, BaoError, kvPath, normalizeAddress, parseKeys, parseMounts, parseReply, parseSecret } from "./bao";
+import {
+  apiUrl,
+  BaoError,
+  fromFields,
+  kvPath,
+  normalizeAddress,
+  parseKeys,
+  parseMounts,
+  parseReply,
+  parseSecret,
+  secretName,
+  toFields,
+  writeBody,
+} from "./bao";
 
 describe("addresses and paths", () => {
   test("normalizes typed addresses", () => {
@@ -63,5 +76,54 @@ describe("replies", () => {
     expect(live).toMatchObject({ values: { user: "app" }, version: 3, deleted: false });
     const gone = parseSecret({ data: { data: null, metadata: { version: 4, deletion_time: "2026-01-01T00:00:00Z" } } }, 2);
     expect(gone.deleted).toBe(true);
+  });
+});
+
+describe("writing", () => {
+  const v2 = { path: "secret/", version: 2 as const, description: "" };
+  const v1 = { path: "kv/", version: 1 as const, description: "" };
+
+  test("writes KV v2 with check-and-set and KV v1 as plain data", () => {
+    expect(kvPath(v2, "apps/db", "write")).toBe("secret/data/apps/db");
+    expect(writeBody(v2, { a: "1" }, 3)).toEqual({ data: { a: "1" }, options: { cas: 3 } });
+    expect(writeBody(v2, { a: "1" }, 0)).toEqual({ data: { a: "1" }, options: { cas: 0 } });
+    expect(kvPath(v1, "apps/db", "write")).toBe("kv/apps/db");
+    expect(writeBody(v1, { a: "1" }, 0)).toEqual({ a: "1" });
+  });
+
+  test("keeps non-string values as JSON through an edit", () => {
+    const fields = toFields({ user: "app", port: 5432, config: { tls: true }, empty: "" });
+    expect(fields.map((f) => f.json)).toEqual([false, true, true, false]);
+    fields[1]!.text = "5433";
+    expect(fromFields(fields)).toEqual({ user: "app", port: 5433, config: { tls: true }, empty: "" });
+  });
+
+  test("a JSON-looking string stays a string", () => {
+    expect(fromFields([{ key: "n", text: "42", json: false }])).toEqual({ n: "42" });
+  });
+
+  test("refuses fields it can't save", () => {
+    expect(() => fromFields([{ key: " ", text: "x", json: false }])).toThrow("Every value needs a key.");
+    expect(() =>
+      fromFields([
+        { key: "a", text: "1", json: false },
+        { key: "a ", text: "2", json: false },
+      ]),
+    ).toThrow('The key "a" is there twice.');
+    expect(() => fromFields([{ key: "c", text: "{", json: true }])).toThrow('The value of "c" is not valid JSON.');
+    expect(() => fromFields([{ key: "", text: "", json: false }])).toThrow("Add at least one key.");
+  });
+
+  test("checks new secret names", () => {
+    expect(secretName(" /db/password ")).toBe("db/password");
+    expect(() => secretName("db/")).toThrow();
+    expect(() => secretName("db//x")).toThrow();
+    expect(() => secretName("../x")).toThrow();
+  });
+
+  test("explains a check-and-set conflict", () => {
+    expect(() =>
+      parseReply({ status: 400, body: '{"errors":["check-and-set parameter did not match the current version"]}' }),
+    ).toThrow(/Someone changed this secret/);
   });
 });

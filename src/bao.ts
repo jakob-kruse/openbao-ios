@@ -38,9 +38,65 @@ export function apiUrl(address: string, path: string, list = false): string {
 }
 
 /** API paths for listing a folder and reading a secret in a KV mount. */
-export function kvPath(mount: Mount, path: string, action: "list" | "read"): string {
+export function kvPath(mount: Mount, path: string, action: "list" | "read" | "write"): string {
   if (mount.version === 1) return joinPath(mount.path, path);
   return joinPath(mount.path, action === "list" ? "metadata" : "data", path);
+}
+
+/**
+ * The body of a KV write. KV v2 sends check-and-set: cas 0 only creates, cas n only
+ * replaces version n, so an edit never overwrites a version someone wrote meanwhile.
+ */
+export function writeBody(mount: Mount, values: Record<string, unknown>, cas: number): unknown {
+  return mount.version === 1 ? values : { data: values, options: { cas } };
+}
+
+export interface Field {
+  key: string;
+  text: string;
+  /** The value was not a string, so the text is JSON and is parsed back on save. */
+  json: boolean;
+}
+
+export function toFields(values: Record<string, unknown>): Field[] {
+  return Object.entries(values).map(([key, value]) => ({
+    key,
+    text: formatValue(value),
+    json: typeof value !== "string",
+  }));
+}
+
+/** Turns edited fields back into secret data, or throws an Error saying what to fix. */
+export function fromFields(fields: Field[]): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const field of fields) {
+    const key = field.key.trim();
+    if (key === "" && field.text === "") continue;
+    if (key === "") throw new Error("Every value needs a key.");
+    if (Object.hasOwn(values, key)) throw new Error(`The key "${key}" is there twice.`);
+    if (field.json) {
+      try {
+        values[key] = JSON.parse(field.text);
+      } catch {
+        throw new Error(`The value of "${key}" is not valid JSON.`);
+      }
+    } else {
+      values[key] = field.text;
+    }
+  }
+  if (Object.keys(values).length === 0) throw new Error("Add at least one key.");
+  return values;
+}
+
+/** Checks a new secret's name, which may contain folders such as "db/password". */
+export function secretName(input: string): string {
+  const name = input.trim().replace(/^\/+/, "");
+  if (name === "") throw new Error("Enter a name for the secret.");
+  if (name.endsWith("/")) throw new Error("A secret's name can't end with a slash.");
+  if (name.split("/").some((part) => part === "" || part === "." || part === "..")) {
+    throw new Error("A secret's name can't contain empty, \".\" or \"..\" parts.");
+  }
+  return name;
 }
 
 function parseJson(body: string): unknown {
@@ -83,6 +139,9 @@ export function parseReply(reply: Reply): Record<string, unknown> {
           : reply.status === 503
             ? "The server is sealed or unavailable."
             : `The server answered with HTTP ${reply.status}.`;
+    if (/check-and-set parameter did not match/i.test(detail)) {
+      throw new BaoError("Someone changed this secret since you opened it. Go back, reopen it and edit again.", reply.status);
+    }
     throw new BaoError(detail || fallback, reply.status);
   }
   return isRecord(json) ? json : {};
