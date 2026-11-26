@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/testflight [--build-only] <version> <build>
+
+Builds, signs and uploads OpenBao for iOS on an Amp Mac satellite, the
+same way Crow's satellite fallback does: installs the Bun version
+package.json pins and the Rust iOS targets, selects the newest release
+Xcode, builds with `tauri ios build` and Xcode's automatic signing with the
+App Store Connect API key, checks the signed build number and uploads the
+.ipa with altool. App Store Connect then processes it for 5 to 30 minutes;
+add it to a TestFlight group with the app_store_connect tool.
+
+<version> is CFBundleShortVersionString (such as 0.1.0), <build> is
+CFBundleVersion and must be new to App Store Connect (use the commit count
+of the released commit). --build-only stops after signing.
+
+Environment (mac_sidecar signing sets them):
+  ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH, APPLE_TEAM_ID
+EOF
+}
+
+upload=true
+args=()
+for argument in "$@"; do
+  case "$argument" in
+    --build-only) upload=false ;;
+    -h | --help) usage; exit 0 ;;
+    -*) usage >&2; exit 64 ;;
+    *) args+=("$argument") ;;
+  esac
+done
+((${#args[@]} == 2)) || { usage >&2; exit 64; }
+version="${args[0]}"
+build="${args[1]}"
+
+if [[ "$(uname)" != Darwin ]]; then
+  echo "This runs on the Mac satellite. On the orb, run it through mac_shell." >&2
+  exit 69
+fi
+for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_PATH APPLE_TEAM_ID; do
+  [[ -n "${!name:-}" ]] || { echo "Missing $name. Run mac_sidecar signing first." >&2; exit 64; }
+done
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+
+bun_version="$(sed -n 's/.*"packageManager": "bun@\([^"]*\)".*/\1/p' package.json)"
+export PATH="$HOME/.bun/bin:$PATH"
+if [[ "$(bun --version 2>/dev/null || true)" != "$bun_version" ]]; then
+  curl -fsSL https://bun.sh/install | bash -s "bun-v$bun_version" >/dev/null
+fi
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim >/dev/null
+
+# The image's default Xcode can be a beta, which App Store Connect rejects.
+best="" best_version=""
+for app in /Applications/Xcode*.app; do
+  [[ ! -L "$app" ]] || continue
+  case "$app" in *[Bb]eta* | *-RC*) continue ;; esac
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$app/Contents/Info.plist" 2>/dev/null)" != XcodeBeta ]] || continue
+  v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/version.plist" 2>/dev/null)" || continue
+  if [[ -z "$best" || "$(printf '%s\n%s\n' "$best_version" "$v" | sort -V | tail -n 1)" == "$v" ]]; then
+    best="$app" best_version="$v"
+  fi
+done
+[[ -n "$best" ]] || { echo "Found no release Xcode in /Applications." >&2; exit 69; }
+[[ "$(xcode-select -p)" == "$best/Contents/Developer" ]] || sudo -n xcode-select -s "$best"
+echo "Building OpenBao $version ($build) with Xcode $best_version, team $APPLE_TEAM_ID"
+
+bun install --frozen-lockfile
+APPLE_API_KEY="$ASC_KEY_ID" \
+  APPLE_API_ISSUER="$ASC_ISSUER_ID" \
+  APPLE_API_KEY_PATH="$ASC_KEY_PATH" \
+  bun run tauri ios build \
+  --ci \
+  --export-method app-store-connect \
+  --config "{\"version\":\"$version\",\"bundle\":{\"iOS\":{\"bundleVersion\":\"$build\",\"developmentTeam\":\"$APPLE_TEAM_ID\"}}}"
+
+built="src-tauri/gen/apple/build/arm64/OpenBao.ipa"
+[[ -f "$built" ]] || { echo "The build finished without $built." >&2; exit 70; }
+signed="$(unzip -p "$built" Payload/OpenBao.app/Info.plist | plutil -extract CFBundleVersion raw -)"
+if [[ "$signed" != "$build" ]]; then
+  echo "The signed app has build number $signed instead of $build; do not upload it." >&2
+  exit 70
+fi
+mkdir -p build
+ipa="build/OpenBao-$version-$build.ipa"
+cp "$built" "$ipa"
+echo "Signed $ipa"
+[[ "$upload" == true ]] || exit 0
+
+keys="$(mktemp -d)"
+trap 'rm -rf "$keys"' EXIT
+cp "$ASC_KEY_PATH" "$keys/AuthKey_$ASC_KEY_ID.p8"
+API_PRIVATE_KEYS_DIR="$keys" xcrun altool --upload-app --type ios --file "$ipa" \
+  --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+echo "Uploaded OpenBao $version ($build). App Store Connect processes it for 5 to 30 minutes."

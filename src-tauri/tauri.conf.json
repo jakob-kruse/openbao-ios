@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OpenBao",
+  "version": "0.1.0",
+  "identifier": "dev.j4k4.openbao",
+  "build": {
+    "beforeBuildCommand": "bun run build",
+    "beforeDevCommand": "bun run dev",
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{ "title": "OpenBao", "useHttpsScheme": true }],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "icon": ["icons/icon.png"],
+    "iOS": { "developmentTeam": "5UY97HW88N", "minimumSystemVersion": "18.0" }
+  }
+}

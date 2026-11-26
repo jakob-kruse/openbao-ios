@@ -1,0 +1,523 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  apiUrl,
+  BaoError,
+  formatTtl,
+  formatValue,
+  joinPath,
+  kvPath,
+  type KvVersion,
+  type Mount,
+  normalizeAddress,
+  parseKeys,
+  parseMounts,
+  parseReply,
+  parseSecret,
+  type Reply,
+} from "./bao";
+
+interface Session {
+  address: string;
+  namespace: string;
+  token: string;
+  /** True when the app got the token from a password login, so signing out revokes it. */
+  issued: boolean;
+}
+
+type LoginMethod = "token" | "userpass" | "ldap";
+
+type Screen =
+  | { kind: "mounts" }
+  | { kind: "folder"; mount: Mount; path: string }
+  | { kind: "secret"; mount: Mount; path: string };
+
+const native = "__TAURI_INTERNALS__" in window;
+const app = document.querySelector<HTMLDivElement>("#app")!;
+
+let session: Session | null = null;
+let stack: Screen[] = [];
+
+// ---------------------------------------------------------------- requests
+
+async function send(
+  method: string,
+  address: string,
+  path: string,
+  options: { token?: string; namespace?: string; body?: unknown; list?: boolean } = {},
+): Promise<Record<string, unknown>> {
+  const url = apiUrl(address, path, options.list);
+  const body = options.body === undefined ? undefined : JSON.stringify(options.body);
+  let reply: Reply;
+  try {
+    if (native) {
+      reply = await invoke<Reply>("bao_request", {
+        method,
+        url,
+        token: options.token ?? null,
+        namespace: options.namespace || null,
+        body: body ?? null,
+      });
+    } else {
+      const headers: Record<string, string> = { "X-Vault-Request": "true" };
+      if (options.token) headers["X-Vault-Token"] = options.token;
+      if (options.namespace) headers["X-Vault-Namespace"] = options.namespace;
+      const response = await fetch(url, { method, headers, body });
+      reply = { status: response.status, body: await response.text() };
+    }
+  } catch (error) {
+    throw new BaoError(`Could not reach ${address}: ${String(error)}`, 0);
+  }
+  return parseReply(reply);
+}
+
+function call(method: string, path: string, options: { body?: unknown; list?: boolean } = {}) {
+  if (!session) throw new BaoError("Not signed in.", 401);
+  return send(method, session.address, path, { ...options, token: session.token, namespace: session.namespace });
+}
+
+async function saveSession(value: Session | null) {
+  session = value;
+  if (native) {
+    if (value) await invoke("save_session", { session: JSON.stringify(value) });
+    else await invoke("clear_session");
+  } else if (value) {
+    sessionStorage.setItem("session", JSON.stringify(value));
+  } else {
+    sessionStorage.removeItem("session");
+  }
+}
+
+async function loadSession(): Promise<Session | null> {
+  const text = native ? await invoke<string | null>("load_session") : sessionStorage.getItem("session");
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as Session;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- rendering
+
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props: Partial<HTMLElementTagNameMap[K]> & { dataset?: Record<string, string> } = {},
+  ...children: (Node | string | null | undefined | false)[]
+): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  const { dataset, ...rest } = props;
+  Object.assign(element, rest);
+  if (dataset) Object.assign(element.dataset, dataset);
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    element.append(child);
+  }
+  return element;
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function errorBox(text: string) {
+  return h("p", { className: "error", role: "alert" }, text);
+}
+
+function header(title: string, subtitle?: string, onBack?: () => void) {
+  return h(
+    "header",
+    { className: "bar" },
+    onBack ? h("button", { className: "back", onclick: onBack, ariaLabel: "Back" }, "‹ Back") : h("span"),
+    h("div", { className: "titles" }, h("h1", {}, title), subtitle ? h("p", { className: "sub" }, subtitle) : null),
+    session
+      ? h("button", { className: "link", onclick: () => void signOut() }, "Sign out")
+      : h("span"),
+  );
+}
+
+function loading() {
+  return h("p", { className: "muted center" }, "Loading…");
+}
+
+function show(...nodes: Node[]) {
+  app.replaceChildren(...nodes);
+  window.scrollTo(0, 0);
+}
+
+// ---------------------------------------------------------------- sign in
+
+function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginMethod; username?: string; mountPath?: string }) {
+  let method: LoginMethod = previous?.method ?? "token";
+  const address = h("input", {
+    type: "url",
+    name: "address",
+    placeholder: "https://bao.example.com:8200",
+    value: previous?.address ?? localStorage.getItem("address") ?? "",
+    autocapitalize: "off",
+    spellcheck: false,
+    required: true,
+  });
+  address.setAttribute("autocorrect", "off");
+  const namespace = h("input", {
+    name: "namespace",
+    placeholder: "Optional",
+    value: previous?.namespace ?? localStorage.getItem("namespace") ?? "",
+    autocapitalize: "off",
+    spellcheck: false,
+  });
+  const mountPath = h("input", { name: "mount", autocapitalize: "off", spellcheck: false, value: previous?.mountPath ?? "" });
+  const username = h("input", {
+    name: "username",
+    autocomplete: "username",
+    autocapitalize: "off",
+    spellcheck: false,
+    value: previous?.username ?? "",
+  });
+  const secret = h("input", { type: "password", name: "secret", autocomplete: "current-password" });
+  const secretLabel = h("span", {}, "Token");
+  const userFields = h(
+    "div",
+    { className: "fields" },
+    h("label", {}, h("span", {}, "Username"), username),
+    h("label", {}, h("span", {}, "Auth mount path"), mountPath),
+  );
+
+  const tabs = h("div", { className: "segmented", role: "tablist" });
+  const methods: [LoginMethod, string][] = [
+    ["token", "Token"],
+    ["userpass", "Userpass"],
+    ["ldap", "LDAP"],
+  ];
+  const sync = () => {
+    for (const button of tabs.querySelectorAll("button")) {
+      button.ariaSelected = String(button.dataset.method === method);
+    }
+    userFields.hidden = method === "token";
+    secretLabel.textContent = method === "token" ? "Token" : "Password";
+    secret.autocomplete = method === "token" ? "off" : "current-password";
+    if (method !== "token" && (mountPath.value === "" || mountPath.value === "userpass" || mountPath.value === "ldap")) {
+      mountPath.value = method;
+    }
+  };
+  for (const [value, label] of methods) {
+    tabs.append(
+      h("button", {
+        type: "button",
+        role: "tab",
+        dataset: { method: value },
+        textContent: label,
+        onclick: () => {
+          method = value;
+          sync();
+        },
+      }),
+    );
+  }
+  sync();
+
+  const submit = h("button", { type: "submit", className: "primary" }, "Sign in");
+  const form = h(
+    "form",
+    { className: "card", noValidate: true },
+    h("label", {}, h("span", {}, "Server address"), address),
+    h("label", {}, h("span", {}, "Namespace"), namespace),
+    h("div", { className: "field-title" }, "Sign in with"),
+    tabs,
+    userFields,
+    h("label", {}, secretLabel, secret),
+    error ? errorBox(error) : null,
+    submit,
+  );
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const base = normalizeAddress(address.value);
+    if (!base) return renderLogin("Enter the server address.", { method });
+    if (!secret.value) {
+      secret.focus();
+      return;
+    }
+    submit.disabled = true;
+    submit.textContent = "Signing in…";
+    const ns = namespace.value.trim();
+    const form = { address: base, namespace: ns, method, username: username.value.trim(), mountPath: mountPath.value.trim() };
+    try {
+      let token = secret.value.trim();
+      if (method !== "token") {
+        const mount = form.mountPath || method;
+        const reply = await send("POST", base, joinPath("auth", mount, "login", form.username), {
+          namespace: ns,
+          body: { password: secret.value },
+        });
+        const auth = reply.auth as { client_token?: string } | undefined;
+        if (!auth?.client_token) throw new Error("The server did not return a token.");
+        token = auth.client_token;
+      }
+      await send("GET", base, "auth/token/lookup-self", { token, namespace: ns });
+      localStorage.setItem("address", base);
+      localStorage.setItem("namespace", ns);
+      await saveSession({ address: base, namespace: ns, token, issued: method !== "token" });
+      stack = [{ kind: "mounts" }];
+      void render();
+    } catch (error) {
+      renderLogin(message(error), form);
+    }
+  };
+
+  show(
+    h(
+      "main",
+      { className: "login" },
+      h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 72, height: 72 }), h("h1", {}, "OpenBao")),
+      h("p", { className: "muted center" }, "Connect to your OpenBao or Vault server to browse and read secrets."),
+      form,
+    ),
+  );
+}
+
+async function signOut() {
+  const current = session;
+  await saveSession(null);
+  stack = [];
+  renderLogin();
+  if (current?.issued) {
+    // A pasted token stays valid; one the app got from a password login is revoked.
+    send("POST", current.address, "auth/token/revoke-self", { token: current.token, namespace: current.namespace }).catch(
+      () => {},
+    );
+  }
+}
+
+// ---------------------------------------------------------------- screens
+
+function push(screen: Screen) {
+  stack.push(screen);
+  void render();
+}
+
+function back() {
+  stack.pop();
+  void render();
+}
+
+async function render() {
+  const screen = stack.at(-1);
+  if (!session || !screen) return renderLogin();
+  try {
+    if (screen.kind === "mounts") await renderMounts();
+    else if (screen.kind === "folder") await renderFolder(screen.mount, screen.path);
+    else await renderSecret(screen.mount, screen.path);
+  } catch (error) {
+    // OpenBao answers an expired or revoked token with a plain 403, like a missing policy;
+    // only a failing lookup-self tells them apart.
+    if (error instanceof BaoError && (error.status === 401 || error.status === 403)) {
+      const valid = await call("GET", "auth/token/lookup-self").then(
+        () => true,
+        (lookup: unknown) => !(lookup instanceof BaoError && (lookup.status === 401 || lookup.status === 403)),
+      );
+      if (!valid) {
+        await saveSession(null);
+        return renderLogin("Your session ended. Sign in again.");
+      }
+    }
+    show(
+      header("Error", undefined, stack.length > 1 ? back : undefined),
+      h(
+        "main",
+        {},
+        errorBox(message(error)),
+        h("button", { className: "secondary", onclick: () => void render() }, "Try again"),
+      ),
+    );
+  }
+}
+
+async function renderMounts() {
+  const host = session!.address.replace(/^https?:\/\//, "");
+  show(header("Secrets", host), h("main", {}, loading()));
+
+  const [lookup, mountsResult] = await Promise.all([
+    call("GET", "auth/token/lookup-self"),
+    call("GET", "sys/internal/ui/mounts").then(
+      (json) => ({ ok: true as const, mounts: parseMounts(json) }),
+      (error: unknown) => ({ ok: false as const, error: message(error) }),
+    ),
+  ]);
+  const info = (lookup.data ?? {}) as { display_name?: string; policies?: string[]; ttl?: number };
+
+  const list = h("ul", { className: "list" });
+  if (mountsResult.ok) {
+    for (const mount of mountsResult.mounts) {
+      list.append(
+        row("🗄", mount.path, mount.description || `KV version ${mount.version}`, () =>
+          push({ kind: "folder", mount, path: "" }),
+        ),
+      );
+    }
+  }
+
+  const manualPath = h("input", { placeholder: "secret/", autocapitalize: "off", spellcheck: false });
+  const manualVersion = h(
+    "select",
+    {},
+    h("option", { value: "2", textContent: "KV v2" }),
+    h("option", { value: "1", textContent: "KV v1" }),
+  );
+  const manual = h(
+    "form",
+    { className: "card inline" },
+    h("div", { className: "field-title" }, "Open a mount by path"),
+    h("div", { className: "row-fields" }, manualPath, manualVersion, h("button", { type: "submit", className: "secondary" }, "Open")),
+  );
+  manual.onsubmit = (event) => {
+    event.preventDefault();
+    const path = manualPath.value.trim().replace(/^\/+|\/+$/g, "");
+    if (!path) return;
+    push({
+      kind: "folder",
+      mount: { path: `${path}/`, version: Number(manualVersion.value) as KvVersion, description: "" },
+      path: "",
+    });
+  };
+
+  show(
+    header("Secrets", host),
+    h(
+      "main",
+      {},
+      h(
+        "section",
+        { className: "card token" },
+        h("div", { className: "token-name" }, info.display_name || "token"),
+        h("div", { className: "muted" }, `Policies: ${(info.policies ?? []).join(", ") || "none"}`),
+        h("div", { className: "muted" }, `Token: ${typeof info.ttl === "number" ? formatTtl(info.ttl) : "unknown"}`),
+      ),
+      h("h2", {}, "Key/value mounts"),
+      mountsResult.ok
+        ? mountsResult.mounts.length > 0
+          ? list
+          : h("p", { className: "muted" }, "This token can't see any KV mounts.")
+        : errorBox(`Could not list mounts: ${mountsResult.error}`),
+      manual,
+    ),
+  );
+}
+
+function row(icon: string, title: string, detail: string, onclick: () => void) {
+  return h(
+    "li",
+    {},
+    h(
+      "button",
+      { className: "row", onclick },
+      h("span", { className: "icon", ariaHidden: "true" }, icon),
+      h("span", { className: "text" }, h("span", { className: "title" }, title), detail ? h("span", { className: "detail" }, detail) : null),
+      h("span", { className: "chevron", ariaHidden: "true" }, "›"),
+    ),
+  );
+}
+
+async function renderFolder(mount: Mount, path: string) {
+  const title = path ? path.replace(/\/$/, "").split("/").at(-1)! + "/" : mount.path;
+  const subtitle = joinPath(mount.path, path);
+  show(header(title, subtitle, back), h("main", {}, loading()));
+
+  let keys: string[];
+  try {
+    keys = parseKeys(await call("GET", kvPath(mount, path, "list"), { list: true }));
+  } catch (error) {
+    if (error instanceof BaoError && error.status === 404) keys = [];
+    else throw error;
+  }
+
+  const list = h("ul", { className: "list" });
+  for (const key of keys) {
+    const folder = key.endsWith("/");
+    list.append(
+      row(folder ? "📁" : "🔑", key, "", () =>
+        push({ kind: folder ? "folder" : "secret", mount, path: joinPath(path, key) }),
+      ),
+    );
+  }
+  show(
+    header(title, subtitle, back),
+    h("main", {}, keys.length > 0 ? list : h("p", { className: "muted center" }, "No secrets here.")),
+  );
+}
+
+async function renderSecret(mount: Mount, path: string) {
+  const title = path.split("/").at(-1)!;
+  const subtitle = joinPath(mount.path, path);
+  show(header(title, subtitle, back), h("main", {}, loading()));
+
+  const secret = parseSecret(await call("GET", kvPath(mount, path, "read")), mount.version);
+  const entries = Object.entries(secret.values ?? {});
+
+  const list = h("ul", { className: "list values" });
+  for (const [key, value] of entries) {
+    const text = formatValue(value);
+    const output = h("code", { className: "value masked" }, "••••••••");
+    let visible = false;
+    const toggle = h("button", { className: "link", type: "button" }, "Show");
+    toggle.onclick = () => {
+      visible = !visible;
+      output.textContent = visible ? text : "••••••••";
+      output.classList.toggle("masked", !visible);
+      toggle.textContent = visible ? "Hide" : "Show";
+    };
+    const copy = h("button", { className: "link", type: "button" }, "Copy");
+    copy.onclick = async () => {
+      await copyText(text);
+      copy.textContent = "Copied";
+      setTimeout(() => (copy.textContent = "Copy"), 1500);
+    };
+    list.append(
+      h(
+        "li",
+        { className: "value-row" },
+        h("div", { className: "value-head" }, h("span", { className: "title" }, key), h("span", { className: "actions" }, toggle, copy)),
+        output,
+      ),
+    );
+  }
+
+  const meta = [
+    secret.version !== undefined ? `Version ${secret.version}` : null,
+    secret.createdTime ? `Updated ${new Date(secret.createdTime).toLocaleString()}` : null,
+  ].filter(Boolean);
+
+  show(
+    header(title, subtitle, back),
+    h(
+      "main",
+      {},
+      meta.length > 0 ? h("p", { className: "muted" }, meta.join(" · ")) : null,
+      secret.deleted
+        ? h("p", { className: "muted center" }, "The latest version of this secret is deleted.")
+        : entries.length > 0
+          ? list
+          : h("p", { className: "muted center" }, "This secret has no keys."),
+    ),
+  );
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = h("textarea", { value: text });
+    document.body.append(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+  }
+}
+
+// ---------------------------------------------------------------- start
+
+session = await loadSession().catch(() => null);
+if (session) {
+  stack = [{ kind: "mounts" }];
+  void render();
+} else {
+  renderLogin();
+}
