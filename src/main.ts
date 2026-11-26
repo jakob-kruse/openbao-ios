@@ -30,6 +30,18 @@ interface Session {
   token: string;
   /** True when the app got the token from a password login, so signing out revokes it. */
   issued: boolean;
+  /**
+   * The Keychain item needs Face ID, the app locks when it goes to the background,
+   * and a token from a password login is renewed for as long as the server allows.
+   */
+  faceId?: boolean;
+}
+
+/** What the sign-in form fills in again after a session ends. */
+interface LoginDetails {
+  method?: LoginMethod;
+  username?: string;
+  mountPath?: string;
 }
 
 type LoginMethod = "token" | "userpass" | "ldap";
@@ -47,6 +59,10 @@ const app = document.querySelector<HTMLDivElement>("#app")!;
 
 let session: Session | null = null;
 let stack: Screen[] = [];
+/** "Face ID", "Touch ID" or "Optic ID" when the device can lock the session with it. */
+const biometry = native ? await invoke<string | null>("biometry").catch(() => null) : null;
+/** After this long in the background, a Face ID session asks for Face ID again. */
+const LOCK_AFTER_MS = 60_000;
 
 // ---------------------------------------------------------------- requests
 
@@ -86,10 +102,24 @@ function call(method: string, path: string, options: { body?: unknown; list?: bo
   return send(method, session.address, path, { ...options, token: session.token, namespace: session.namespace });
 }
 
+/**
+ * Renews a token as far as the server allows: OpenBao caps the increment at the token's
+ * max TTL (such as the auth mount's or user's token_max_ttl), so one renewal reaches it.
+ * A token that isn't renewable keeps its TTL.
+ */
+async function extend(value: Session) {
+  if (!value.faceId || !value.issued) return;
+  await send("POST", value.address, "auth/token/renew-self", {
+    token: value.token,
+    namespace: value.namespace,
+    body: { increment: "8760h" },
+  }).catch(() => {});
+}
+
 async function saveSession(value: Session | null) {
   session = value;
   if (native) {
-    if (value) await invoke("save_session", { session: JSON.stringify(value) });
+    if (value) await invoke("save_session", { session: JSON.stringify(value), faceId: value.faceId ?? false });
     else await invoke("clear_session");
   } else if (value) {
     sessionStorage.setItem("session", JSON.stringify(value));
@@ -157,8 +187,9 @@ function show(...nodes: Node[]) {
 
 // ---------------------------------------------------------------- sign in
 
-function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginMethod; username?: string; mountPath?: string }) {
-  let method: LoginMethod = previous?.method ?? "token";
+function renderLogin(error = "", given?: Partial<Session> & LoginDetails) {
+  const previous: Partial<Session> & LoginDetails = given ?? JSON.parse(localStorage.getItem("login") ?? "{}");
+  let method: LoginMethod = previous.method ?? "token";
   const address = h("input", {
     type: "url",
     name: "address",
@@ -233,6 +264,8 @@ function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginM
   }
   sync();
 
+  const faceId = h("input", { type: "checkbox", name: "face-id", checked: localStorage.getItem("faceId") !== "false" });
+  faceId.setAttribute("switch", "");
   const submit = h("button", { type: "submit", className: "primary" }, "Sign in");
   const form = h(
     "form",
@@ -243,6 +276,19 @@ function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginM
     tabs,
     userFields,
     h("label", {}, secretLabel, secret),
+    biometry
+      ? h(
+          "label",
+          { className: "toggle" },
+          h(
+            "span",
+            { className: "text" },
+            h("span", { className: "title" }, `Stay signed in with ${biometry}`),
+            h("span", { className: "detail" }, `Keeps the session as long as the server allows and asks for ${biometry} when you open the app.`),
+          ),
+          faceId,
+        )
+      : null,
     error ? errorBox(error) : null,
     submit,
   );
@@ -292,10 +338,14 @@ function renderLogin(error = "", previous?: Partial<Session> & { method?: LoginM
           throw new Error("The server did not return a token.");
         }
       }
+      const signedIn: Session = { address: base, namespace: ns, token, issued: method !== "token", faceId: biometry !== null && faceId.checked };
       await send("GET", base, "auth/token/lookup-self", { token, namespace: ns });
+      await extend(signedIn);
       localStorage.setItem("address", base);
       localStorage.setItem("namespace", ns);
-      await saveSession({ address: base, namespace: ns, token, issued: method !== "token" });
+      localStorage.setItem("login", JSON.stringify({ method, username: form.username, mountPath: form.mountPath } satisfies LoginDetails));
+      if (biometry) localStorage.setItem("faceId", String(faceId.checked));
+      await saveSession(signedIn);
       stack = [{ kind: "mounts" }];
       void render();
     } catch (error) {
@@ -394,6 +444,7 @@ async function signOut() {
   const current = session;
   await saveSession(null);
   stack = [];
+  cover.hidden = true;
   renderLogin();
   if (current?.issued) {
     // A pasted token stays valid; one the app got from a password login is revoked.
@@ -460,7 +511,10 @@ async function renderMounts() {
       (error: unknown) => ({ ok: false as const, error: message(error) }),
     ),
   ]);
-  const info = (lookup.data ?? {}) as { display_name?: string; policies?: string[]; ttl?: number };
+  const info = (lookup.data ?? {}) as { display_name?: string; policies?: string[]; ttl?: number; expire_time?: string | null };
+  const until = info.expire_time && (info.ttl ?? 0) > 0
+    ? ` (until ${new Date(info.expire_time).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })})`
+    : "";
 
   const list = h("ul", { className: "list" });
   if (mountsResult.ok) {
@@ -507,7 +561,8 @@ async function renderMounts() {
         { className: "card token" },
         h("div", { className: "token-name" }, info.display_name || "token"),
         h("div", { className: "muted" }, `Policies: ${(info.policies ?? []).join(", ") || "none"}`),
-        h("div", { className: "muted" }, `Token: ${typeof info.ttl === "number" ? formatTtl(info.ttl) : "unknown"}`),
+        h("div", { className: "muted" }, `Token: ${typeof info.ttl === "number" ? formatTtl(info.ttl) + until : "unknown"}`),
+        session!.faceId ? h("div", { className: "muted" }, `Locked with ${biometry ?? "Face ID"}`) : null,
       ),
       h("h2", {}, "Key/value mounts"),
       mountsResult.ok
@@ -832,12 +887,78 @@ async function copyText(text: string) {
   }
 }
 
+// ---------------------------------------------------------------- lock
+
+/**
+ * Covers the app while it is in the background (so the app switcher doesn't show secrets)
+ * and while a Face ID session is locked. The screen underneath stays, so an edit isn't lost.
+ */
+const cover = h("div", { className: "cover", hidden: true });
+document.body.append(cover);
+let hiddenAt = 0;
+
+function showCover(locked: boolean, error = "") {
+  const brand = h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 72, height: 72 }), h("h1", {}, "OpenBao"));
+  cover.replaceChildren(
+    h(
+      "main",
+      { className: "login" },
+      brand,
+      locked
+        ? h(
+            "div",
+            { className: "stack" },
+            h("p", { className: "muted center" }, "Your session is locked."),
+            error ? errorBox(error) : null,
+            h("button", { className: "primary", onclick: () => void unlock() }, `Unlock with ${biometry ?? "Face ID"}`),
+            h("button", { className: "secondary", onclick: () => void signOut() }, "Sign out"),
+          )
+        : null,
+    ),
+  );
+  cover.hidden = false;
+}
+
+/** Reads the session from the Keychain, which asks for Face ID when the session needs it. */
+async function unlock() {
+  let loaded: Session | null;
+  try {
+    loaded = await loadSession();
+  } catch (error) {
+    return showCover(true, message(error) === "canceled" ? "" : message(error));
+  }
+  cover.hidden = true;
+  if (!loaded) {
+    // The Keychain item is gone, such as after the passcode was removed.
+    const ended = session !== null;
+    session = null;
+    stack = [];
+    return renderLogin(ended ? "Your session ended. Sign in again." : "");
+  }
+  const resumed = session?.token === loaded.token && stack.length > 0;
+  session = loaded;
+  await extend(loaded);
+  if (!resumed) {
+    stack = [{ kind: "mounts" }];
+    void render();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!session?.faceId) return;
+  if (document.hidden) {
+    // A locked cover stays locked.
+    if (!cover.hidden) return;
+    hiddenAt = Date.now();
+    showCover(false);
+  } else if (!cover.hidden && cover.querySelector("button") === null) {
+    // Back within the minute: no Face ID needed.
+    if (Date.now() - hiddenAt < LOCK_AFTER_MS) cover.hidden = true;
+    else void unlock();
+  }
+});
+
 // ---------------------------------------------------------------- start
 
-session = await loadSession().catch(() => null);
-if (session) {
-  stack = [{ kind: "mounts" }];
-  void render();
-} else {
-  renderLogin();
-}
+showCover(false);
+void unlock();

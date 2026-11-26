@@ -2,7 +2,7 @@
 
 An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vault) servers. It uses the same stack as Crow for iOS: a [Tauri 2](https://v2.tauri.app) shell that runs a small Vite + TypeScript web UI (`src/`) in WKWebView, with a Rust core (`src-tauri/`). The app is bundle ID `dev.j4k4.openbao`, team `5UY97HW88N`, and needs iOS 18 or later.
 
-## What it does (0.3)
+## What it does (0.4)
 
 - Connect to a server by address, with an optional namespace.
 - Sign in with a token, or with a username and password through a userpass or LDAP auth mount (the mount path can be changed). When the server enforces login MFA, such as TOTP, the app asks for the code.
@@ -10,6 +10,7 @@ An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vaul
 - Browse the KV mounts the token can see (from `sys/internal/ui/mounts`), or open a mount by path when the token can't list mounts. KV v1 and v2 both work.
 - Browse folders and read secrets. Values are masked until you tap Show, and Copy puts one on the clipboard. KV v2 shows the version and when it was written, and says when the latest version is deleted.
 - The session (address, namespace, token) is kept in the iOS Keychain, so the app stays signed in. Sign out deletes it and revokes tokens the app got from a password login; a pasted token stays valid. When the token expires or is revoked, the app asks to sign in again.
+- Stay signed in with Face ID (a switch when signing in, on by default when the device has Face ID or Touch ID). The Keychain item then needs Face ID, or the passcode as a fallback, to read; it never leaves the device and is deleted when the passcode is removed. The app asks for Face ID when it starts and when it comes back after more than a minute in the background, and covers its screen while in the background. A token from a password login is renewed right after sign-in and at each unlock with a large increment, which the server caps at the token's maximum TTL, so the session lasts until that maximum (`token_max_ttl` / `token_explicit_max_ttl` of the auth mount or user) instead of the shorter default TTL. After that the app asks to sign in again and fills in the method, mount and username.
 
 - Create a secret in a folder (New secret; the name may contain folders, such as `db/password`) and edit a secret's keys and values (Edit). KV v2 writes use check-and-set: a new secret never replaces an existing one, and an edit fails instead of overwriting a version someone wrote after you opened the secret. On KV v1, which has no history, the app checks that a new name is free first, and saving an edit replaces the secret. Values that aren't strings (numbers, objects) are edited as JSON.
 
@@ -21,8 +22,8 @@ Other secret engines and other auth methods (OIDC, AppRole, certificates) are no
 
 - `src/bao.ts` has the pure parts of the OpenBao API (addresses, KV paths, parsing replies and errors), tested in `src/bao.test.ts` (`bun test`). `src/main.ts` is the UI.
 - Requests go through the Rust command `bao_request` (`src-tauri/src/lib.rs`, reqwest with the system TLS), because OpenBao doesn't send CORS headers for the app's origin. In a plain browser (`bun run dev`) the UI uses `fetch` and keeps the session in `sessionStorage`, which needs CORS enabled on the server.
-- `save_session`, `load_session` and `clear_session` keep the session in the Keychain (`security-framework`).
-- `src-tauri/Info.ios.plist` adds `ITSAppUsesNonExemptEncryption: false` (TestFlight's export compliance question) and allows plain HTTP to local network addresses.
+- `save_session`, `load_session` and `clear_session` keep the session in the Keychain (`security-framework`); with Face ID on, the item has a user-presence access control, so reading it shows the Face ID prompt (off the main thread). `biometry` reports Face ID, Touch ID or Optic ID through LocalAuthentication. The iOS Simulator returns such items without a prompt, so check Face ID on a device.
+- `src-tauri/Info.ios.plist` adds `ITSAppUsesNonExemptEncryption: false` (TestFlight's export compliance question), the Face ID usage text and allows plain HTTP to local network addresses.
 - `src-tauri/gen/apple` is the Xcode project `tauri ios init` generated, committed so builds are reproducible. `app-icon.png` is the icon source: `bun run tauri icon app-icon.png`, then delete everything it adds under `src-tauri/icons` except `icon.png`, and remove the alpha channel the App Store refuses: `for f in src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/*.png; do magick "$f" -background '#14213d' -alpha remove -alpha off "PNG24:$f"; done`.
 
 To try the UI locally against a dev server: `bao server -dev -dev-root-token-id=root`, enable CORS (`bao write sys/config/cors enabled=true allowed_origins='*' allowed_headers='X-Vault-Request,X-Vault-Token,X-Vault-Namespace,Content-Type'`), then `bun run dev` and sign in to `http://127.0.0.1:8200` with the token `root`.

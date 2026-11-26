@@ -52,25 +52,48 @@ fn describe(error: reqwest::Error) -> String {
 }
 
 /// The session (address, namespace and token as JSON) lives in the Keychain.
+/// With Face ID on, the Keychain item needs Face ID (or the passcode) to read,
+/// so iOS shows the prompt when the app loads it.
 mod session {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     mod store {
+        use security_framework::access_control::{ProtectionMode, SecAccessControl};
         use security_framework::passwords::{
-            delete_generic_password, get_generic_password, set_generic_password,
+            delete_generic_password, generic_password, set_generic_password_options,
+            AccessControlOptions, PasswordOptions,
         };
 
         const SERVICE: &str = "dev.j4k4.openbao";
         const ACCOUNT: &str = "session";
         const NOT_FOUND: i32 = -25300;
+        const USER_CANCELED: i32 = -128;
+        // Face ID can't be shown yet, such as while the app is still coming to the foreground.
+        const INTERACTION_NOT_ALLOWED: i32 = -25308;
 
-        pub fn save(text: &str) -> Result<(), String> {
-            set_generic_password(SERVICE, ACCOUNT, text.as_bytes()).map_err(|error| error.to_string())
+        pub fn save(text: &str, face_id: bool) -> Result<(), String> {
+            // An item with access control can't be updated without Face ID, so replace it.
+            clear()?;
+            let mut options = PasswordOptions::new_generic_password(SERVICE, ACCOUNT);
+            if face_id {
+                // Face ID, falling back to the passcode; never synced or restored to another device,
+                // and gone when the passcode is removed.
+                let access = SecAccessControl::create_with_protection(
+                    Some(ProtectionMode::AccessibleWhenPasscodeSetThisDeviceOnly),
+                    AccessControlOptions::USER_PRESENCE.bits(),
+                )
+                .map_err(|error| error.to_string())?;
+                options.set_access_control(access);
+            }
+            set_generic_password_options(text.as_bytes(), options).map_err(|error| error.to_string())
         }
 
         pub fn load() -> Result<Option<String>, String> {
-            match get_generic_password(SERVICE, ACCOUNT) {
+            match generic_password(PasswordOptions::new_generic_password(SERVICE, ACCOUNT)) {
                 Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
                 Err(error) if error.code() == NOT_FOUND => Ok(None),
+                Err(error) if error.code() == USER_CANCELED || error.code() == INTERACTION_NOT_ALLOWED => {
+                    Err("canceled".into())
+                }
                 Err(error) => Err(error.to_string()),
             }
         }
@@ -90,7 +113,7 @@ mod session {
 
         static SESSION: Mutex<Option<String>> = Mutex::new(None);
 
-        pub fn save(text: &str) -> Result<(), String> {
+        pub fn save(text: &str, _face_id: bool) -> Result<(), String> {
             *SESSION.lock().unwrap() = Some(text.to_owned());
             Ok(())
         }
@@ -105,14 +128,47 @@ mod session {
         }
     }
 
-    #[tauri::command]
-    pub fn save_session(session: String) -> Result<(), String> {
-        store::save(&session)
+    // Reading a Face ID item blocks until the person answers the prompt, so the
+    // Keychain is used off the main thread.
+    async fn blocking<T: Send + 'static>(
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        tauri::async_runtime::spawn_blocking(work).await.map_err(|error| error.to_string())?
     }
 
     #[tauri::command]
-    pub fn load_session() -> Result<Option<String>, String> {
-        store::load()
+    pub async fn save_session(session: String, face_id: bool) -> Result<(), String> {
+        blocking(move || store::save(&session, face_id)).await
+    }
+
+    /// Fails with "canceled" when the person cancels Face ID.
+    #[tauri::command]
+    pub async fn load_session() -> Result<Option<String>, String> {
+        blocking(store::load).await
+    }
+
+    /// "Face ID", "Touch ID" or "Optic ID" when the device can use it, otherwise null.
+    #[tauri::command]
+    pub fn biometry() -> Option<&'static str> {
+        #[cfg(target_os = "ios")]
+        unsafe {
+            use objc2_local_authentication::{LABiometryType, LAContext, LAPolicy};
+            let context = LAContext::new();
+            if context
+                .canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthenticationWithBiometrics)
+                .is_err()
+            {
+                return None;
+            }
+            match context.biometryType() {
+                LABiometryType::FaceID => Some("Face ID"),
+                LABiometryType::TouchID => Some("Touch ID"),
+                LABiometryType::OpticID => Some("Optic ID"),
+                _ => None,
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        None
     }
 
     #[tauri::command]
@@ -128,7 +184,8 @@ pub fn run() {
             bao_request,
             session::save_session,
             session::load_session,
-            session::clear_session
+            session::clear_session,
+            session::biometry
         ])
         .run(tauri::generate_context!())
         .expect("OpenBao could not start its window");

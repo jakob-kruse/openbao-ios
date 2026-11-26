@@ -9,6 +9,8 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>NSFaceIDUsageDescription</key>
+  <string>OpenBao uses Face ID to unlock your saved session.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>OpenBao connects to servers on your local network when you enter their address.</string>
 </dict>
