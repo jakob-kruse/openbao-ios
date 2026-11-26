@@ -182,16 +182,50 @@ mod session {
     }
 }
 
+/// openbao:// links iOS opened the app with, kept until the web view takes them,
+/// so a link that launched the app isn't lost before the page listens for it.
+static LINKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn keep_link(url: &str) {
+    if url.starts_with("openbao:") {
+        LINKS.lock().unwrap().push(url.to_owned());
+    }
+}
+
+/// Called from main.mm with a link that launched the app, which tao doesn't report.
+#[no_mangle]
+pub extern "C" fn openbao_open_url(url: *const std::ffi::c_char) {
+    if !url.is_null() {
+        keep_link(&unsafe { std::ffi::CStr::from_ptr(url) }.to_string_lossy());
+    }
+}
+
+#[tauri::command]
+fn take_links() -> Vec<String> {
+    std::mem::take(&mut *LINKS.lock().unwrap())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            take_links,
             bao_request,
             session::save_session,
             session::load_session,
             session::clear_session,
             session::biometry
         ])
-        .run(tauri::generate_context!())
-        .expect("OpenBao could not start its window");
+        .build(tauri::generate_context!())
+        .expect("OpenBao could not start its window")
+        .run(|_app, _event| {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                use tauri::Emitter;
+                for url in &urls {
+                    keep_link(url.as_str());
+                }
+                let _ = _app.emit("links", ());
+            }
+        });
 }

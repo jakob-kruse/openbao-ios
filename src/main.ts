@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   apiUrl,
   BaoError,
@@ -16,15 +17,19 @@ import {
   kvUndeletePath,
   kvVersionsPath,
   type KvVersion,
+  type Link,
   loginFromTokenPath,
+  mountFor,
   type Mount,
   normalizeAddress,
   parseKeys,
+  parseLink,
   parseMetadata,
   parseMounts,
   parseReply,
   type Reply,
   readSecret,
+  sameServer,
   type Secret,
   secretName,
   toFields,
@@ -56,8 +61,8 @@ type LoginMethod = "token" | "userpass" | "ldap";
 type Screen =
   | { kind: "mounts" }
   | { kind: "folder"; mount: Mount; path: string }
-  /** A secret, or one of its KV v2 versions when version is set. */
-  | { kind: "secret"; mount: Mount; path: string; version?: number }
+  /** A secret, or one of its KV v2 versions when version is set; key is highlighted. */
+  | { kind: "secret"; mount: Mount; path: string; version?: number; key?: string }
   | { kind: "versions"; mount: Mount; path: string }
   | { kind: "metadata"; mount: Mount; path: string }
   | { kind: "engine"; mount: Mount }
@@ -69,13 +74,17 @@ type Screen =
   | { kind: "account" }
   /** Edits the secret at path, or creates a new one in the folder at path when secret is missing. */
   | { kind: "edit"; mount: Mount; path: string; secret?: Secret }
-  | { kind: "delete"; mount: Mount; path: string; secret: Secret };
+  | { kind: "delete"; mount: Mount; path: string; secret: Secret }
+  /** An openbao:// link (docs/deep-links.md): opens a folder or secret, or asks for values to save. */
+  | { kind: "link"; url: string };
 
 const native = "__TAURI_INTERNALS__" in window;
 const app = document.querySelector<HTMLDivElement>("#app")!;
 
 let session: Session | null = null;
 let stack: Screen[] = [];
+/** A link that arrived while signed out or locked, opened once the session is there. */
+let pendingLink: string | null = null;
 /** "Face ID", "Touch ID" or "Optic ID" when the device can lock the session with it. */
 const biometry = native ? await invoke<string | null>("biometry").catch(() => null) : null;
 /** After this long in the background, a Face ID session asks for Face ID again. */
@@ -366,6 +375,7 @@ function renderLogin(error = "", given?: Partial<Session> & LoginDetails) {
       if (biometry) localStorage.setItem("faceId", String(faceId.checked));
       await saveSession(signedIn);
       stack = [{ kind: "mounts" }];
+      takeLink();
       void render();
     } catch (error) {
       renderLogin(message(error), form);
@@ -378,6 +388,7 @@ function renderLogin(error = "", given?: Partial<Session> & LoginDetails) {
       { className: "login" },
       h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 72, height: 72 }), h("h1", {}, "OpenBao")),
       h("p", { className: "muted center" }, "Connect to your OpenBao or Vault server to browse and read secrets."),
+      h("p", { className: "card plain link-hint", hidden: !pendingLink }, "Sign in to open the link you tapped."),
       form,
     ),
   );
@@ -491,7 +502,7 @@ async function render() {
   try {
     if (screen.kind === "mounts") await renderMounts();
     else if (screen.kind === "folder") await renderFolder(screen.mount, screen.path);
-    else if (screen.kind === "secret") await renderSecret(screen.mount, screen.path, screen.version);
+    else if (screen.kind === "secret") await renderSecret(screen.mount, screen.path, screen.version, screen.key);
     else if (screen.kind === "versions") await renderVersions(screen.mount, screen.path);
     else if (screen.kind === "metadata") await renderMetadata(screen.mount, screen.path);
     else if (screen.kind === "engine") await renderEngine(screen.mount);
@@ -500,6 +511,7 @@ async function render() {
     else if (screen.kind === "policy") await renderPolicy(screen.name);
     else if (screen.kind === "tools") renderTools();
     else if (screen.kind === "account") await renderAccount();
+    else if (screen.kind === "link") await renderLink(screen.url);
     else if (screen.kind === "edit") renderEditor(screen.mount, screen.path, screen.secret);
     else renderDelete(screen.mount, screen.path, screen.secret);
   } catch (error) {
@@ -805,7 +817,7 @@ function renderMissingMount(mount: Mount, title: string, subtitle: string) {
   );
 }
 
-async function renderSecret(mount: Mount, path: string, version?: number) {
+async function renderSecret(mount: Mount, path: string, version?: number, focus?: string) {
   const name = path.split("/").at(-1)!;
   const title = version !== undefined ? `${name} · v${version}` : name;
   const subtitle = joinPath(mount.path, path);
@@ -838,7 +850,7 @@ async function renderSecret(mount: Mount, path: string, version?: number) {
     list.append(
       h(
         "li",
-        { className: "value-row" },
+        { className: key === focus ? "value-row focused" : "value-row" },
         h("div", { className: "value-head" }, h("span", { className: "title" }, key), h("span", { className: "actions" }, toggle, copy)),
         output,
       ),
@@ -928,6 +940,10 @@ async function renderSecret(mount: Mount, path: string, version?: number) {
       status,
     ),
   );
+  if (focus !== undefined) {
+    if (secret.values && !Object.hasOwn(secret.values, focus)) status.replaceChildren(errorBox(`This secret has no key “${focus}”.`));
+    list.querySelector(".focused")?.scrollIntoView({ block: "center" });
+  }
 }
 
 /**
@@ -1269,6 +1285,231 @@ function renderEditor(mount: Mount, path: string, secret?: Secret) {
     ),
   );
   if (creating) name.focus();
+}
+
+// ---------------------------------------------------------------- links
+
+/** Takes an openbao:// link from iOS; it waits for sign-in or Face ID when needed. */
+function openLink(url: string) {
+  pendingLink = url;
+  if (takeLink()) void render();
+  // iOS can hand over the link after the sign-in screen is already showing.
+  else document.querySelector<HTMLElement>(".link-hint")?.removeAttribute("hidden");
+}
+
+/** Puts a waiting link on top of the stack once the app is signed in and unlocked; the caller renders. */
+function takeLink(): boolean {
+  if (!pendingLink || !session || !cover.hidden) return false;
+  if (stack.length === 0) stack = [{ kind: "mounts" }];
+  stack.push({ kind: "link", url: pendingLink });
+  pendingLink = null;
+  return true;
+}
+
+/** Finds the KV mount and the path inside it that a link points to. */
+async function resolveLink(link: Link): Promise<{ mount: Mount; path: string }> {
+  const s = session!;
+  if (link.server && !sameServer(link.server, s.address)) {
+    throw new Error(`This link is for ${link.server}, but you're signed in to ${s.address.replace(/^https?:\/\//, "")}. Sign out and sign in to that server to use it.`);
+  }
+  if (link.namespace !== undefined && link.namespace !== s.namespace.replace(/^\/+|\/+$/g, "")) {
+    throw new Error(`This link is for the namespace "${link.namespace}", but you're signed in to ${s.namespace ? `"${s.namespace}"` : "the root namespace"}.`);
+  }
+  if (link.mount && link.version) {
+    return { mount: { path: link.mount, version: link.version, description: "" }, path: link.path };
+  }
+  const full = link.mount ? joinPath(link.mount, link.path) : link.path;
+  let mount: Mount | undefined;
+  // sys/internal/ui/mounts/<path> names the mount a path is in, for any token with access to the path.
+  try {
+    const data = (await call("GET", joinPath("sys/internal/ui/mounts", full))).data as
+      | { path?: string; type?: string; description?: string; options?: { version?: string } | null }
+      | undefined;
+    if (data?.path) {
+      mount = { path: data.path, type: data.type, version: data.options?.version === "2" ? 2 : 1, description: data.description ?? "" };
+    }
+  } catch {
+    // Fall back to the mount list below.
+  }
+  if (!mount) {
+    const mounts = await call("GET", "sys/internal/ui/mounts").then(parseMounts, () => [] as Mount[]);
+    mount = mountFor(mounts.filter(isBrowsable), full);
+  }
+  if (!mount || (link.mount && mount.path !== link.mount)) {
+    throw new Error(`Can't tell which key/value mount ${full} is in. The link can name it with mount= and kv=.`);
+  }
+  if (!isBrowsable(mount)) throw new Error(`${mount.path} is a ${mount.type} engine, not a key/value mount.`);
+  if (link.version) mount.version = link.version;
+  return { mount, path: full.slice(mount.path.length) };
+}
+
+async function renderLink(url: string) {
+  show(header("Link", undefined, back), h("main", {}, loading()));
+  const link = parseLink(url);
+  const { mount, path } = await resolveLink(link);
+  if (link.action === "write") return renderLinkWrite(link, mount, path);
+  // An open link becomes the folder or secret screen it points to.
+  stack[stack.length - 1] =
+    path === "" || path.endsWith("/") ? { kind: "folder", mount, path } : { kind: "secret", mount, path, key: link.key };
+  return render();
+}
+
+/**
+ * A write link's form: says where the values go and whether that creates a secret or
+ * updates one, asks for the keys the link names, and saves only when the person taps the
+ * button. An update keeps the secret's other keys, and KV v2 uses check-and-set, so a
+ * version written meanwhile isn't overwritten.
+ */
+async function renderLinkWrite(link: Extract<Link, { action: "write" }>, mount: Mount, path: string) {
+  const full = joinPath(mount.path, path);
+  const name = path.split("/").at(-1)!;
+  const title = "Save from link";
+  show(header(title, full, back), h("main", {}, loading()));
+
+  let existing: Secret | null = null;
+  try {
+    existing = await readSecret(call("GET", kvPath(mount, path, "read")), mount.version);
+  } catch (error) {
+    if (isMissingMount(error) || !(error instanceof BaoError && error.status === 404)) throw error;
+  }
+  const current = existing?.values ?? {};
+  const kept = Object.keys(current).filter((key) => !link.fields.some((field) => field.key === key));
+  const host = session!.address.replace(/^https?:\/\//, "");
+
+  const facts = h(
+    "dl",
+    { className: "facts" },
+    h("dt", {}, "Server"),
+    h("dd", {}, host),
+    session!.namespace ? h("dt", {}, "Namespace") : null,
+    session!.namespace ? h("dd", {}, session!.namespace) : null,
+    h("dt", {}, "Secret"),
+    h("dd", {}, h("code", {}, full)),
+    h("dt", {}, "Engine"),
+    h("dd", {}, `KV version ${mount.version} at ${mount.path}`),
+  );
+  const v = existing?.version;
+  const state = !existing
+    ? "There is no secret here yet: saving creates it."
+    : mount.version === 1
+      ? "This secret exists. KV v1 keeps no history: saving replaces it."
+      : existing.deleted
+        ? `This secret exists; its latest version (${v}) is deleted. Saving writes version ${(v ?? 0) + 1}.`
+        : `This secret exists (version ${v}). Saving writes version ${(v ?? 0) + 1}; older versions stay on the server.`;
+  const blocked =
+    link.mode === "create" && existing
+      ? `The link only creates new secrets, and ${full} already exists. Nothing was changed.`
+      : link.mode === "update" && !existing
+        ? `The link only updates an existing secret, and there is nothing at ${full}. Check the path; nothing was changed.`
+        : null;
+  const summary = h(
+    "section",
+    { className: "card" },
+    h("div", { className: "token-name" }, blocked ? name : existing ? `Update ${name}` : `Create ${name}`),
+    facts,
+    blocked ? null : h("p", { className: existing ? "plain notice" : "plain" }, state),
+    existing && kept.length > 0 && !blocked ? h("p", { className: "muted plain" }, `Keys that stay as they are: ${kept.join(", ")}.`) : null,
+  );
+  const note = link.note
+    ? h("section", { className: "card" }, h("div", { className: "field-title" }, "Note in the link (not checked by the app)"), h("p", { className: "plain" }, link.note))
+    : null;
+
+  if (blocked) {
+    show(
+      header(title, full, back),
+      h(
+        "main",
+        { className: "stack" },
+        h("p", { className: "muted plain" }, "A link asked to save a secret."),
+        summary,
+        errorBox(blocked),
+        existing ? h("button", { className: "secondary wide", onclick: () => ((stack[stack.length - 1] = { kind: "secret", mount, path }), void render()) }, "Open the existing secret") : null,
+      ),
+    );
+    return;
+  }
+
+  const rows = h("ul", { className: "list editor" });
+  const inputs: { key: string; value: HTMLTextAreaElement; typed: boolean }[] = [];
+  for (const field of link.fields) {
+    const value = h("textarea", { className: "value", rows: 1, spellcheck: false, autocapitalize: "off", placeholder: "value" });
+    value.setAttribute("autocorrect", "off");
+    const grow = () => {
+      value.style.height = "auto";
+      value.style.height = `${value.scrollHeight}px`;
+    };
+    value.oninput = grow;
+    const generate = h("button", { type: "button", className: "link" }, field.generate ? "Regenerate" : "Generate");
+    generate.onclick = () => {
+      value.value = generatePassword(field.generate ?? 32);
+      grow();
+    };
+    if (field.generate) value.value = generatePassword(field.generate);
+    else if (field.value !== undefined) value.value = field.value;
+    const hints = [
+      field.generate ? `Generated on this device (${field.generate} characters).` : null,
+      field.value !== undefined ? "Prefilled by the link; check it." : null,
+      field.value === undefined && !field.generate ? "Type or paste this value." : null,
+      Object.hasOwn(current, field.key) ? "Replaces the current value." : existing ? "A new key in this secret." : null,
+    ].filter(Boolean);
+    rows.append(
+      h(
+        "li",
+        { className: "field-row" },
+        h("div", { className: "value-head" }, h("span", { className: "title" }, field.key), h("span", { className: "actions" }, generate)),
+        value,
+        hints.length > 0 ? h("span", { className: "detail" }, hints.join(" ")) : null,
+      ),
+    );
+    requestAnimationFrame(grow);
+    inputs.push({ key: field.key, value, typed: field.value === undefined && !field.generate });
+  }
+
+  const status = h("div");
+  const label = existing ? `Update ${full}` : `Create ${full}`;
+  const save = h("button", { type: "submit", className: "primary" }, label);
+  const form = h(
+    "form",
+    { className: "stack", noValidate: true },
+    h("h2", {}, "Values to save"),
+    rows,
+    status,
+    save,
+    h("button", { type: "button", className: "secondary", onclick: back }, "Cancel"),
+  );
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    void attempt(save, "Saving…", status, async () => {
+      const empty = inputs.find((input) => input.typed && input.value.value === "");
+      if (empty) {
+        empty.value.focus();
+        throw new Error(`Enter a value for "${empty.key}".`);
+      }
+      const values: Record<string, unknown> = { ...current };
+      for (const input of inputs) values[input.key] = input.value.value;
+      if (!existing && mount.version === 1) {
+        // KV v1 has no check-and-set, so look again right before writing rather than overwrite.
+        const appeared = await call("GET", kvPath(mount, path, "read")).then(
+          () => true,
+          (error: unknown) => !(error instanceof BaoError && error.status === 404),
+        );
+        if (appeared) throw new Error(`Someone created ${full} meanwhile. Go back and open the link again.`);
+      }
+      await call("POST", kvPath(mount, path, "write"), { body: writeBody(mount, values, existing?.version ?? 0) }).catch((error: unknown) => {
+        if (error instanceof BaoError && /check-and-set|Someone changed/i.test(error.message)) {
+          throw new Error(`${full} changed since the link opened. Go back and open the link again.`);
+        }
+        throw error;
+      });
+      stack[stack.length - 1] = { kind: "secret", mount, path };
+      void render();
+    });
+  };
+
+  show(
+    header(title, full, back),
+    h("main", { className: "stack" }, h("p", { className: "muted plain" }, "A link asks you to save a secret. Check where it goes before you save."), summary, note, form),
+  );
 }
 
 // ---------------------------------------------------------------- secret engines
@@ -1925,6 +2166,9 @@ async function unlock() {
   await extend(loaded);
   if (!resumed) {
     stack = [{ kind: "mounts" }];
+    takeLink();
+    void render();
+  } else if (takeLink()) {
     void render();
   }
 }
@@ -1938,12 +2182,26 @@ document.addEventListener("visibilitychange", () => {
     showCover(false);
   } else if (!cover.hidden && cover.querySelector("button") === null) {
     // Back within the minute: no Face ID needed.
-    if (Date.now() - hiddenAt < LOCK_AFTER_MS) cover.hidden = true;
-    else void unlock();
+    if (Date.now() - hiddenAt < LOCK_AFTER_MS) {
+      cover.hidden = true;
+      if (takeLink()) void render();
+    } else void unlock();
   }
 });
 
 // ---------------------------------------------------------------- start
 
+if (native) {
+  // Rust keeps the links iOS opened the app with until the web view takes them, so one that
+  // started the app isn't lost before this listener exists.
+  const take = async () => {
+    for (const url of await invoke<string[]>("take_links")) openLink(url);
+  };
+  await listen("links", () => void take());
+  await take();
+} else {
+  // In a browser (bun run dev), ?link=openbao://… stands in for tapping a link.
+  pendingLink = new URLSearchParams(location.search).get("link");
+}
 showCover(false);
 void unlock();

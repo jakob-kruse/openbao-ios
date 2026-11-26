@@ -342,3 +342,127 @@ export function formatTtl(seconds: number): string {
 export function isMissingMount(error: unknown): boolean {
   return error instanceof BaoError && error.status === 404 && error.message === "No secret engine is mounted at this path.";
 }
+
+// ---------------------------------------------------------------- links
+
+/** A key a write link asks for: typed by the person, prefilled from the link, or generated on the device. */
+export interface LinkField {
+  key: string;
+  /** A prefilled value from the link; links should only prefill values that aren't secret. */
+  value?: string;
+  /** Generate a random password of this length on the device instead. */
+  generate?: number;
+}
+
+interface LinkTarget {
+  /** The mount, such as "secret/", when the link names it; otherwise the app finds it from path. */
+  mount?: string;
+  /** Relative to mount when it is given, otherwise the full path including the mount. */
+  path: string;
+  version?: KvVersion;
+  /** The server host and namespace the link is for, checked against the session. */
+  server?: string;
+  namespace?: string;
+}
+
+export type Link =
+  | (LinkTarget & { action: "open"; key?: string })
+  | (LinkTarget & { action: "write"; fields: LinkField[]; mode: "any" | "create" | "update"; note?: string });
+
+/**
+ * Parses an openbao:// link (docs/deep-links.md), or throws an Error saying what is wrong.
+ * openbao://open?path=secret/apps/db/creds&key=password opens a folder, secret or key;
+ * openbao://write?path=…&key=password&prefill.username=app&generate.token=40 asks for values to save.
+ */
+export function parseLink(input: string): Link {
+  let url: URL;
+  try {
+    url = new URL(input.trim());
+  } catch {
+    throw new Error("This isn't a valid link.");
+  }
+  if (url.protocol !== "openbao:") throw new Error("This isn't an openbao:// link.");
+  // openbao://write?… parses with host "write"; openbao:write?… with pathname "write".
+  const action = (url.host || url.pathname).replace(/^\/+|\/+$/g, "");
+  if (action !== "open" && action !== "write") throw new Error(`Unknown link action "${action}". Use open or write.`);
+  const params = url.searchParams;
+  const one = (name: string) => {
+    const values = params.getAll(name);
+    if (values.length > 1) throw new Error(`The link has "${name}" more than once.`);
+    const value = values[0]?.trim();
+    return value === "" ? undefined : value;
+  };
+
+  const mount = one("mount")?.replace(/^\/+|\/+$/g, "");
+  const rawPath = (one("path") ?? "").replace(/^\/+/, "");
+  if (!mount && rawPath === "") throw new Error("The link needs a path.");
+  const parts = rawPath.replace(/\/$/, "").split("/");
+  if (rawPath !== "" && parts.some((part) => part === "" || part === "." || part === "..")) {
+    throw new Error("The link's path can't contain empty, \".\" or \"..\" parts.");
+  }
+  const kv = one("kv");
+  if (kv !== undefined && kv !== "1" && kv !== "2") throw new Error("kv must be 1 or 2.");
+  const target: LinkTarget = {
+    mount: mount ? `${mount}/` : undefined,
+    path: rawPath,
+    version: kv === undefined ? undefined : (Number(kv) as KvVersion),
+    server: one("server"),
+    namespace: one("namespace")?.replace(/^\/+|\/+$/g, ""),
+  };
+
+  if (action === "open") {
+    const key = one("key");
+    if (key !== undefined && rawPath.endsWith("/")) throw new Error("A link to a folder can't name a key.");
+    return { action, ...target, key };
+  }
+
+  if (rawPath === "" || rawPath.endsWith("/")) throw new Error("A write link needs the secret's path, not a folder.");
+  const fields: LinkField[] = [];
+  const named = (key: string) => {
+    if (key === "") throw new Error("A key in the link has no name.");
+    let field = fields.find((f) => f.key === key);
+    if (!field) fields.push((field = { key }));
+    return field;
+  };
+  for (const [name, value] of params) {
+    if (name === "key") {
+      named(value.trim());
+    } else if (name.startsWith("prefill.")) {
+      const field = named(name.slice("prefill.".length).trim());
+      if (field.generate !== undefined) throw new Error(`"${field.key}" can't be both prefilled and generated.`);
+      field.value = value;
+    } else if (name.startsWith("generate.")) {
+      const field = named(name.slice("generate.".length).trim());
+      const length = value.trim() === "" ? 32 : Number(value);
+      if (!Number.isInteger(length) || length < 8 || length > 256) {
+        throw new Error(`generate.${field.key} must be a length from 8 to 256.`);
+      }
+      if (field.value !== undefined) throw new Error(`"${field.key}" can't be both prefilled and generated.`);
+      field.generate = length;
+    } else if (!["mount", "path", "kv", "server", "namespace", "mode", "note"].includes(name)) {
+      throw new Error(`The link has an unknown parameter "${name}".`);
+    }
+  }
+  if (fields.length === 0) throw new Error("A write link needs at least one key.");
+  const mode = one("mode") ?? "any";
+  if (mode !== "any" && mode !== "create" && mode !== "update") throw new Error("mode must be any, create or update.");
+  return { action, ...target, fields, mode, note: one("note") };
+}
+
+/** True when a link's server (a host, host:port or address) is the session's server. */
+export function sameServer(linkServer: string, address: string): boolean {
+  const host = (value: string) => {
+    try {
+      return new URL(normalizeAddress(value)).host.toLowerCase();
+    } catch {
+      return value.toLowerCase();
+    }
+  };
+  return host(linkServer) === host(address);
+}
+
+/** The mount a path is in: the longest mount path that is a prefix of it. */
+export function mountFor(mounts: Mount[], path: string): Mount | undefined {
+  const full = path.endsWith("/") ? path : `${path}/`;
+  return mounts.filter((mount) => full.startsWith(mount.path)).sort((a, b) => b.path.length - a.path.length)[0];
+}

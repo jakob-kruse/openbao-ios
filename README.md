@@ -2,7 +2,7 @@
 
 An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vault) servers. It uses the same stack as Crow for iOS: a [Tauri 2](https://v2.tauri.app) shell that runs a small Vite + TypeScript web UI (`src/`) in WKWebView, with a Rust core (`src-tauri/`). The app is bundle ID `dev.j4k4.openbao`, team `5UY97HW88N`, and needs iOS 18 or later.
 
-## What it does (0.5)
+## What it does (0.6)
 
 - Connect to a server by address, with an optional namespace.
 - Sign in with a token, or with a username and password through a userpass or LDAP auth mount (the mount path can be changed). When the server enforces login MFA, such as TOTP, the app asks for the code.
@@ -23,6 +23,7 @@ An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vaul
 - Policies: list, read, create, edit and delete ACL policies (root is read-only, default can't be deleted).
 - Token & account: the token's details, renew it, copy its accessor, create a child token with chosen policies, TTL and number of uses, and change the own password after a userpass login (needs update on `auth/<mount>/users/<name>/password`).
 - Long lists have a filter field.
+- `openbao://` links ([docs/deep-links.md](docs/deep-links.md)) open a folder, a secret or one key of a secret, or open a form that asks for values (typed, prefilled with non-secret values, or generated on the device) and creates or updates one secret. The form shows the server, path and engine, whether it creates or updates (and which keys stay), and saves only when you tap the button. Agents can send such links instead of asking you to type paths.
 
 Not in this version: using transit, PKI, TOTP or other non-KV engines, managing auth methods, entities and groups, leases, and OIDC, AppRole or certificate login.
 
@@ -31,7 +32,8 @@ Not in this version: using transit, PKI, TOTP or other non-KV engines, managing 
 - `src/bao.ts` has the pure parts of the OpenBao API (addresses, KV paths, parsing replies and errors), tested in `src/bao.test.ts` (`bun test`). `src/main.ts` is the UI.
 - Requests go through the Rust command `bao_request` (`src-tauri/src/lib.rs`, reqwest with the system TLS), because OpenBao doesn't send CORS headers for the app's origin. In a plain browser (`bun run dev`) the UI uses `fetch` and keeps the session in `sessionStorage`, which needs CORS enabled on the server.
 - `save_session`, `load_session` and `clear_session` keep the session in the Keychain (`security-framework`); with Face ID on, the item has a user-presence access control, so reading it shows the Face ID prompt (off the main thread). `biometry` reports Face ID, Touch ID or Optic ID through LocalAuthentication. The iOS Simulator returns such items without a prompt, so check Face ID on a device.
-- `src-tauri/Info.ios.plist` adds `ITSAppUsesNonExemptEncryption: false` (TestFlight's export compliance question), the Face ID usage text and allows plain HTTP to local network addresses.
+- iOS hands `openbao://` links to a running app as `RunEvent::Opened`. tao doesn't report a link that launches the app (it comes in the scene's connection options), so `gen/apple/Sources/openbao/main.mm` wraps tao's `scene:willConnectToSession:options:` and passes those links to `openbao_open_url` in `lib.rs`. `lib.rs` keeps the links until the web view takes them with `take_links` (after a `links` event). Regenerating the Xcode project with `tauri ios init` would drop the `main.mm` change. `parseLink` in `bao.ts` checks the link, `renderLink` in `main.ts` finds the mount and shows the screen.
+- `src-tauri/Info.ios.plist` adds the `openbao` URL scheme, `ITSAppUsesNonExemptEncryption: false` (TestFlight's export compliance question), the Face ID usage text and allows plain HTTP to local network addresses.
 - `src-tauri/gen/apple` is the Xcode project `tauri ios init` generated, committed so builds are reproducible. `app-icon.png` is the icon source: `bun run tauri icon app-icon.png`, then delete everything it adds under `src-tauri/icons` except `icon.png`, and remove the alpha channel the App Store refuses: `for f in src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/*.png; do magick "$f" -background '#14213d' -alpha remove -alpha off "PNG24:$f"; done`.
 
 To try the UI locally against a dev server: `bao server -dev -dev-root-token-id=root`, enable CORS (`bao write sys/config/cors enabled=true allowed_origins='*' allowed_headers='X-Vault-Request,X-Vault-Token,X-Vault-Namespace,X-Vault-Wrap-TTL,Content-Type'`), then `bun run dev` and sign in to `http://127.0.0.1:8200` with the token `root`.

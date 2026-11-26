@@ -12,13 +12,16 @@ import {
   kvUndeletePath,
   kvVersionsPath,
   loginFromTokenPath,
+  mountFor,
   normalizeAddress,
   parseMetadata,
   parseKeys,
+  parseLink,
   parseMounts,
   parseReply,
   parseSecret,
   readSecret,
+  sameServer,
   secretName,
   toFields,
   writeBody,
@@ -249,5 +252,70 @@ describe("account", () => {
     expect(real).toHaveLength(64);
     expect(real).toMatch(/^[A-Za-z0-9\-_.!@#%+=]+$/);
     expect(new Set(generatePassword(4000)).size).toBe(66);
+  });
+});
+
+describe("openbao:// links", () => {
+  test("opens a folder, a secret or a key, with or without the // form", () => {
+    expect(parseLink("openbao://open?path=secret/apps/")).toEqual({ action: "open", path: "secret/apps/", mount: undefined, version: undefined, server: undefined, namespace: undefined, key: undefined });
+    const key = parseLink("openbao:open?mount=/kv/&path=db/creds&key=password&kv=1");
+    expect(key).toMatchObject({ action: "open", mount: "kv/", path: "db/creds", key: "password", version: 1 });
+  });
+
+  test("collects write keys in order, with prefilled and generated values", () => {
+    const link = parseLink(
+      "openbao://write?path=secret/apps/db&prefill.username=app%20user&key=password&generate.token=40&generate.salt&mode=create&note=For%20the%20API",
+    );
+    if (link.action !== "write") throw new Error("expected a write link");
+    expect(link.fields).toEqual([
+      { key: "username", value: "app user" },
+      { key: "password" },
+      { key: "token", generate: 40 },
+      { key: "salt", generate: 32 },
+    ]);
+    expect(link.mode).toBe("create");
+    expect(link.note).toBe("For the API");
+    expect(parseLink("openbao://write?path=a/b&key=x")).toMatchObject({ mode: "any" });
+  });
+
+  test("a prefill and key for the same name are one field", () => {
+    const link = parseLink("openbao://write?path=a/b&key=user&prefill.user=bob");
+    expect(link.action === "write" && link.fields).toEqual([{ key: "user", value: "bob" }]);
+  });
+
+  test("refuses links that are wrong or ambiguous", () => {
+    const fails = (url: string, text: RegExp) => expect(() => parseLink(url)).toThrow(text);
+    fails("https://example.com/open?path=a", /openbao:\/\//);
+    fails("openbao://delete?path=a/b", /Unknown link action/);
+    fails("openbao://open", /needs a path/);
+    fails("openbao://open?path=secret/../sys/x", /\.\./);
+    fails("openbao://open?path=a/b&path=a/c", /more than once/);
+    fails("openbao://open?path=a/b/&key=x", /folder can't name a key/);
+    fails("openbao://write?path=secret/apps/", /not a folder/);
+    fails("openbao://write?path=a/b", /at least one key/);
+    fails("openbao://write?path=a/b&prefill.x=1&generate.x=20", /both/);
+    fails("openbao://write?path=a/b&generate.x=4", /8 to 256/);
+    fails("openbao://write?path=a/b&key=x&mode=replace", /mode must/);
+    fails("openbao://write?path=a/b&key=x&value.x=1", /unknown parameter "value.x"/);
+    fails("openbao://open?path=a&kv=3", /kv must/);
+  });
+
+  test("matches servers by host and port, not scheme or path", () => {
+    expect(sameServer("bao.example.com:8200", "https://bao.example.com:8200")).toBe(true);
+    expect(sameServer("https://BAO.example.com:8200/ui", "https://bao.example.com:8200")).toBe(true);
+    expect(sameServer("bao.example.com", "https://bao.example.com:8200")).toBe(false);
+    expect(sameServer("evil.example.com", "https://bao.example.com")).toBe(false);
+  });
+
+  test("finds the longest mount a path is in", () => {
+    const mounts = [
+      { path: "secret/", version: 2 as const, description: "" },
+      { path: "secret/team/", version: 1 as const, description: "" },
+      { path: "secrets/", version: 2 as const, description: "" },
+    ];
+    expect(mountFor(mounts, "secret/team/db")?.path).toBe("secret/team/");
+    expect(mountFor(mounts, "secret/teams/db")?.path).toBe("secret/");
+    expect(mountFor(mounts, "secrets")?.path).toBe("secrets/");
+    expect(mountFor(mounts, "other/x")).toBeUndefined();
   });
 });

@@ -373,10 +373,12 @@ main > .secondary {
   font-weight: 600;
 }
 
-textarea {
+textarea,
+textarea.value {
   font: inherit;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
-  font-size: 15px;
+  /* Below 16px, iOS zooms the page when the field gets focus. */
+  font-size: 16px;
   color: var(--text);
   background: var(--bg);
   border: 1px solid var(--line);
@@ -533,4 +535,41 @@ main.stack > .wide {
   width: 28px;
   flex-shrink: 0;
   text-align: center;
+}
+
+.value-row.focused {
+  box-shadow: inset 3px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--card));
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  margin: 0;
+  font-size: 15px;
+}
+
+.facts dt {
+  color: var(--muted);
+}
+
+.facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.notice {
+  color: #b26a00;
+}
+
+@media (prefers-color-scheme: dark) {
+  .notice {
+    color: #ffb340;
+  }
+}
+
+.link-hint {
+  margin-bottom: 16px;
 }
