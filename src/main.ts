@@ -74,8 +74,12 @@ type Screen =
   | { kind: "account" }
   /** Edits the secret at path, or creates a new one in the folder at path when secret is missing. */
   | { kind: "edit"; mount: Mount; path: string; secret?: Secret }
-  | { kind: "delete"; mount: Mount; path: string; secret: Secret }
-  /** An openbao:// link (docs/deep-links.md): opens a folder or secret, or asks for values to save. */
+  /**
+   * Asks before deleting the secret, or only the KV v2 version when version is set. link is
+   * set when an openbao:// delete link opened it; the screen then says so and shows its note.
+   */
+  | { kind: "delete"; mount: Mount; path: string; secret: Secret; version?: number; link?: { note?: string } }
+  /** An openbao:// link (docs/deep-links.md): opens a folder or secret, asks for values to save, or asks to delete. */
   | { kind: "link"; url: string };
 
 const native = "__TAURI_INTERNALS__" in window;
@@ -513,7 +517,7 @@ async function render() {
     else if (screen.kind === "account") await renderAccount();
     else if (screen.kind === "link") await renderLink(screen.url);
     else if (screen.kind === "edit") renderEditor(screen.mount, screen.path, screen.secret);
-    else renderDelete(screen.mount, screen.path, screen.secret);
+    else renderDelete(screen.mount, screen.path, screen.secret, screen.version, screen.link);
   } catch (error) {
     // OpenBao answers an expired or revoked token with a plain 403, like a missing policy;
     // only a failing lookup-self tells them apart.
@@ -1112,8 +1116,12 @@ async function renderMetadata(mount: Mount, path: string) {
   show(header("Secret settings", subtitle, back), h("main", {}, form));
 }
 
-/** Asks before deleting, and says plainly what can and can't be undone. */
-function renderDelete(mount: Mount, path: string, secret: Secret) {
+/**
+ * Asks before deleting, and says plainly what can and can't be undone. With version (KV v2),
+ * it deletes or destroys only that version. Nothing is deleted until the person taps a button,
+ * also when a link opened this screen.
+ */
+function renderDelete(mount: Mount, path: string, secret: Secret, version?: number, link?: { note?: string }) {
   const name = path.split("/").at(-1)!;
   const full = joinPath(mount.path, path);
   const status = h("div");
@@ -1123,10 +1131,17 @@ function renderDelete(mount: Mount, path: string, secret: Secret) {
     button.textContent = "Deleting…";
     status.replaceChildren();
     try {
-      await call("DELETE", kvDeletePath(mount, path, scope));
-      // Back to the secret for a recoverable delete, so Restore is right there; to the folder otherwise.
+      // A soft delete names the version the button shows, so one written meanwhile stays.
+      const only = version ?? (scope === "latest" ? secret.version : undefined);
+      if (mount.version === 2 && only !== undefined) {
+        await call("POST", kvVersionsPath(mount, path, scope === "latest" ? "delete" : "destroy"), { body: { versions: [only] } });
+      } else {
+        await call("DELETE", kvDeletePath(mount, path, scope));
+      }
+      // Back to the secret (or version) for a recoverable delete, so Restore is right there;
+      // to the folder when the whole secret is gone.
       stack.pop();
-      if (scope === "all") stack.pop();
+      if (scope === "all" && version === undefined) stack.pop();
       void render();
     } catch (error) {
       status.replaceChildren(errorBox(message(error)));
@@ -1136,26 +1151,60 @@ function renderDelete(mount: Mount, path: string, secret: Secret) {
   };
 
   const sections: Node[] = [];
-  if (mount.version === 2 && !secret.deleted) {
-    const label = secret.version !== undefined ? `Delete version ${secret.version}` : "Delete the latest version";
-    const soft = h("button", { type: "button", className: "destructive" }, label);
-    soft.onclick = () => void run(soft, label, "latest");
+  if (link) {
+    // A link can only open this screen; say where it points before anything is tapped.
+    const facts = h(
+      "dl",
+      { className: "facts" },
+      h("dt", {}, "Server"),
+      h("dd", {}, session!.address.replace(/^https?:\/\//, "")),
+      session!.namespace ? h("dt", {}, "Namespace") : null,
+      session!.namespace ? h("dd", {}, session!.namespace) : null,
+      h("dt", {}, "Secret"),
+      h("dd", {}, h("code", {}, full)),
+      version !== undefined ? h("dt", {}, "Version") : null,
+      version !== undefined ? h("dd", {}, String(version)) : null,
+      h("dt", {}, "Engine"),
+      h("dd", {}, `KV version ${mount.version} at ${mount.path}`),
+    );
     sections.push(
       h(
         "section",
         { className: "card" },
-        h("div", { className: "token-name" }, "Delete the latest version"),
+        h("div", { className: "token-name" }, "A link asks you to delete this"),
+        facts,
+        h("p", { className: "plain notice" }, "Nothing is deleted until you tap a delete button below. Go back if you didn't expect this."),
+      ),
+    );
+    if (link.note) {
+      sections.push(
+        h("section", { className: "card" }, h("div", { className: "field-title" }, "Note in the link (not checked by the app)"), h("p", { className: "plain" }, link.note)),
+      );
+    }
+  }
+  if (mount.version === 2 && !secret.deleted) {
+    const heading = version !== undefined ? `Delete version ${version}` : "Delete the latest version";
+    const label = version ?? secret.version;
+    const soft = h("button", { type: "button", className: "destructive" }, label !== undefined ? `Delete version ${label}` : heading);
+    soft.onclick = () => void run(soft, soft.textContent!, "latest");
+    sections.push(
+      h(
+        "section",
+        { className: "card" },
+        h("div", { className: "token-name" }, heading),
         h(
           "p",
           { className: "muted plain" },
-          "Hides the newest version so apps can't read it. Older versions and the history stay, and you can restore it from this secret's screen.",
+          version !== undefined
+            ? "Hides this version so apps can't read it. The other versions and the history stay, and you can restore it from the version's screen."
+            : "Hides the newest version so apps can't read it. Older versions and the history stay, and you can restore it from this secret's screen.",
         ),
         soft,
       ),
     );
   }
 
-  const permanent = mount.version === 1 ? "Delete permanently" : "Delete all versions permanently";
+  const permanent = version !== undefined ? `Destroy version ${version} permanently` : mount.version === 1 ? "Delete permanently" : "Delete all versions permanently";
   const confirm = h("input", { name: "confirm", placeholder: name, autocomplete: "off", autocapitalize: "off", spellcheck: false });
   confirm.setAttribute("autocorrect", "off");
   const hard = h("button", { type: "button", className: "destructive", disabled: true }, permanent);
@@ -1169,9 +1218,11 @@ function renderDelete(mount: Mount, path: string, secret: Secret) {
       h(
         "p",
         { className: "muted plain" },
-        mount.version === 1
-          ? "KV v1 keeps no history: the secret is gone for good and can't be restored."
-          : "Destroys every version and the secret's history. This can't be undone.",
+        version !== undefined
+          ? "Destroys this version's data. The other versions stay, but this one can't be restored."
+          : mount.version === 1
+            ? "KV v1 keeps no history: the secret is gone for good and can't be restored."
+            : "Destroys every version and the secret's history. This can't be undone.",
       ),
       h("label", {}, h("span", {}, `Type “${name}” to confirm`), confirm),
       hard,
@@ -1179,8 +1230,14 @@ function renderDelete(mount: Mount, path: string, secret: Secret) {
   );
 
   show(
-    header(`Delete ${name}`, full, back),
-    h("main", { className: "stack" }, h("p", { className: "muted" }, `You're about to delete ${full}.`), ...sections, status),
+    header(version !== undefined ? `Delete ${name} · v${version}` : `Delete ${name}`, full, back),
+    h(
+      "main",
+      { className: "stack" },
+      h("p", { className: "muted" }, version !== undefined ? `You're about to delete version ${version} of ${full}.` : `You're about to delete ${full}.`),
+      ...sections,
+      status,
+    ),
   );
 }
 
@@ -1348,9 +1405,41 @@ async function renderLink(url: string) {
   const link = parseLink(url);
   const { mount, path } = await resolveLink(link);
   if (link.action === "write") return renderLinkWrite(link, mount, path);
+  if (link.action === "delete") return renderLinkDelete(link, mount, path);
   // An open link becomes the folder or secret screen it points to.
   stack[stack.length - 1] =
     path === "" || path.endsWith("/") ? { kind: "folder", mount, path } : { kind: "secret", mount, path, key: link.key };
+  return render();
+}
+
+/**
+ * A delete link opens the same confirmation as Delete… on a secret, or on one version, with
+ * the secret (or version) screen and its folder underneath, so Back and a finished delete
+ * land where they would in the app. It never deletes by itself.
+ */
+async function renderLinkDelete(link: Extract<Link, { action: "delete" }>, mount: Mount, path: string) {
+  const full = joinPath(mount.path, path);
+  const version = link.secretVersion;
+  if (version !== undefined && mount.version === 1) throw new Error(`${mount.path} is KV version 1, which has no versions. Leave version out of the link.`);
+  let secret: Secret;
+  try {
+    secret = await readSecret(call("GET", kvPath(mount, path, "read"), version !== undefined ? { query: { version } } : {}), mount.version);
+  } catch (error) {
+    if (!isMissingMount(error) && error instanceof BaoError && error.status === 404) {
+      throw new Error(version !== undefined ? `There is no version ${version} of ${full}. Nothing was deleted.` : `There is nothing at ${full}. Nothing was deleted.`);
+    }
+    throw error;
+  }
+  if (version !== undefined && secret.version !== version) throw new Error(`There is no version ${version} of ${full}. Nothing was deleted.`);
+  if (secret.destroyed) throw new Error(`Version ${version ?? secret.version} of ${full} is already destroyed. Nothing was deleted.`);
+  const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
+  stack.splice(
+    -1,
+    1,
+    { kind: "folder", mount, path: folder },
+    { kind: "secret", mount, path, version },
+    { kind: "delete", mount, path, secret, version, link: { note: link.note } },
+  );
   return render();
 }
 

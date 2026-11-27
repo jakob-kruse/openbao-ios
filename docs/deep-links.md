@@ -1,11 +1,12 @@
 # openbao:// links
 
-OpenBao for iOS (0.6 and later) opens `openbao://` links. An agent or a script can send one to show a folder, a secret or one key, or to ask the person for values and save them at a given path. Tapping the link opens the app. If the app isn't signed in or is locked, it opens the link after sign-in or Face ID.
+OpenBao for iOS (0.6 and later) opens `openbao://` links. An agent or a script can send one to show a folder, a secret or one key, to ask the person for values and save them at a given path, or (0.7 and later) to ask the person to delete a secret or one version. Tapping the link opens the app. If the app isn't signed in or is locked, it opens the link after sign-in or Face ID.
 
-There are two actions:
+There are three actions:
 
 - `openbao://open?…` opens a folder, a secret, or a secret with one key highlighted (to Show or Copy it). It never changes anything.
 - `openbao://write?…` opens a form for one secret. The form says which server, namespace and path it writes to and whether it creates the secret or updates an existing one. Nothing is saved until the person taps Create or Update.
+- `openbao://delete?…` opens the same delete confirmation as Delete… on a secret, for the whole secret or, with `version`, for one KV v2 version. The screen says that a link asks for it and shows the server, namespace, path, version and engine. Nothing is deleted until the person taps a delete button there; a permanent delete still needs the secret's name typed.
 
 ## Parameters
 
@@ -13,16 +14,17 @@ Encode every value with URL encoding (`encodeURIComponent`). Spaces become `%20`
 
 | Parameter | Actions | Meaning |
 |---|---|---|
-| `path` | both | Required. The full path including the mount, such as `secret/apps/db/creds`. A trailing `/` means a folder (`open` only). `.`, `..` and empty segments are refused. |
-| `mount` | both | Optional. The mount, such as `secret`. `path` is then relative to it. Without `mount`, the app asks the server which mount `path` is in, which works with nested mounts too. |
-| `kv` | both | Optional, `1` or `2`. With `mount`, it skips the lookup. Normally leave it out. |
-| `server` | both | Optional. The server's host and port, such as `bao.example.com:8200` (a full address also works). If it doesn't match the signed-in server, the app refuses the link. Set it whenever you know it. |
-| `namespace` | both | Optional. The namespace the link is for. When it's given and differs from the session's namespace, the app refuses the link. Leave it out to use whatever namespace the app is signed in to. |
-| `key` | both | `open`: the key to highlight. `write`: a key the person types or pastes. Repeat it for several keys. |
+| `path` | all | Required. The full path including the mount, such as `secret/apps/db/creds`. A trailing `/` means a folder (`open` only). `.`, `..` and empty segments are refused. |
+| `mount` | all | Optional. The mount, such as `secret`. `path` is then relative to it. Without `mount`, the app asks the server which mount `path` is in, which works with nested mounts too. |
+| `kv` | all | Optional, `1` or `2`. With `mount`, it skips the lookup. Normally leave it out. |
+| `server` | all | Optional. The server's host and port, such as `bao.example.com:8200` (a full address also works). If it doesn't match the signed-in server, the app refuses the link. Set it whenever you know it. |
+| `namespace` | all | Optional. The namespace the link is for. When it's given and differs from the session's namespace, the app refuses the link. Leave it out to use whatever namespace the app is signed in to. |
+| `key` | open, write | `open`: the key to highlight. `write`: a key the person types or pastes. Repeat it for several keys. |
 | `prefill.<key>=<value>` | write | A key with a value the person can check and change. **Only for values that aren't secret** (usernames, hosts, ports, URLs). |
 | `generate.<key>=<length>` | write | A key whose value is a random password generated on the device (8 to 256 characters, 32 when the length is empty). The person can regenerate or replace it. |
 | `mode` | write | `any` (default): create, or update when the secret exists. `create`: refuse when it exists. `update`: refuse when it doesn't exist. |
-| `note` | write | Optional short text shown above the form, such as what the secret is for. The app shows it as the link's text, not something it checked. |
+| `version` | delete | Optional. One KV v2 version to delete, such as `3`. Without it, the confirmation offers to delete the latest version (recoverable) or all versions (permanent). Refused on KV v1, which has no versions. |
+| `note` | write, delete | Optional short text shown above the form or confirmation, such as what the secret is for or why it should go. The app shows it as the link's text, not something it checked. |
 
 The form lists the keys in the order the link names them. Unknown parameters and the same parameter twice make the app refuse the link, so a typo doesn't go unnoticed.
 
@@ -32,14 +34,25 @@ The form lists the keys in the order the link names them. Unknown parameters and
 - **Update**: keeps the secret's other keys and replaces or adds only the keys in the link. The form lists the keys that stay. On KV v2 it writes a new version with check-and-set against the version the form read, so nothing someone wrote meanwhile is overwritten (the app asks to open the link again). On KV v1, which has no history, the form says that saving replaces the secret.
 - After saving, the app shows the secret.
 
-The link can't delete anything, can't remove keys, and can't write outside the one secret at `path`. The person's token decides what's allowed, as everywhere else in the app.
+A write link can't delete anything, can't remove keys, and can't write outside the one secret at `path`. The person's token decides what's allowed, as everywhere else in the app.
+
+## What deleting does
+
+A delete link only opens the confirmation; the person chooses there, exactly as when they tap Delete… in the app:
+
+- **Without `version`, KV v2**: *Delete version N* hides the latest version N (it can be restored from the secret's screen), or *Delete all versions permanently* removes the secret and its history after the person types the secret's name. The soft delete names version N, so a version written after the screen opened isn't touched.
+- **With `version`, KV v2**: *Delete version N* hides that version (restorable), or *Destroy version N permanently* destroys its data after the person types the secret's name. Other versions stay.
+- **KV v1**: *Delete permanently*, after the person types the secret's name.
+
+The app refuses the link without deleting anything when the server or namespace doesn't match, when nothing is at `path`, when the version doesn't exist, or when it is already destroyed. Back leaves everything as it was. After a delete, the app shows the secret (or version) for a recoverable delete and its folder otherwise.
 
 ## Safety rules for agents
 
 - Never put a secret value in a link. Links end up in chat logs, clipboard history and browser history. Use `key=` for values the person types and `generate.` for random ones; `prefill.` only for values that may be public.
 - Set `server` (and `namespace` if one is used) so a link can't write to the wrong server.
 - Use `mode=create` for a new secret and `mode=update` for changing one you know exists, so a wrong path fails instead of doing the other thing.
-- Tell the person what the link does in the same message. The app shows it again before saving.
+- Tell the person what the link does in the same message. The app shows it again before saving or deleting.
+- For a delete, name the `version` when you mean one version, and say in `note` why it should go.
 
 ## Examples
 
@@ -59,6 +72,18 @@ Open a secret with the key to copy highlighted:
 
 ```
 openbao://open?server=bao.example.com:8200&path=secret/apps/billing/db&key=password
+```
+
+Ask to delete one leaked version of a secret:
+
+```
+openbao://delete?server=bao.example.com:8200&path=secret/apps/billing/db&version=2&note=Version%202%20has%20the%20leaked%20password
+```
+
+Ask to delete a secret that is no longer used:
+
+```
+openbao://delete?server=bao.example.com:8200&path=secret/apps/old-service/api&note=old-service%20was%20shut%20down
 ```
 
 Open a folder:

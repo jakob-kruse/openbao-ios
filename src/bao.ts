@@ -367,12 +367,15 @@ interface LinkTarget {
 
 export type Link =
   | (LinkTarget & { action: "open"; key?: string })
-  | (LinkTarget & { action: "write"; fields: LinkField[]; mode: "any" | "create" | "update"; note?: string });
+  | (LinkTarget & { action: "write"; fields: LinkField[]; mode: "any" | "create" | "update"; note?: string })
+  /** Opens the delete confirmation for a secret, or for one KV v2 version; it never deletes by itself. */
+  | (LinkTarget & { action: "delete"; secretVersion?: number; note?: string });
 
 /**
  * Parses an openbao:// link (docs/deep-links.md), or throws an Error saying what is wrong.
  * openbao://open?path=secret/apps/db/creds&key=password opens a folder, secret or key;
- * openbao://write?path=…&key=password&prefill.username=app&generate.token=40 asks for values to save.
+ * openbao://write?path=…&key=password&prefill.username=app&generate.token=40 asks for values to save;
+ * openbao://delete?path=…&version=3 asks whether to delete a secret or one version.
  */
 export function parseLink(input: string): Link {
   let url: URL;
@@ -384,7 +387,9 @@ export function parseLink(input: string): Link {
   if (url.protocol !== "openbao:") throw new Error("This isn't an openbao:// link.");
   // openbao://write?… parses with host "write"; openbao:write?… with pathname "write".
   const action = (url.host || url.pathname).replace(/^\/+|\/+$/g, "");
-  if (action !== "open" && action !== "write") throw new Error(`Unknown link action "${action}". Use open or write.`);
+  if (action !== "open" && action !== "write" && action !== "delete") {
+    throw new Error(`Unknown link action "${action}". Use open, write or delete.`);
+  }
   const params = url.searchParams;
   const one = (name: string) => {
     const values = params.getAll(name);
@@ -416,7 +421,19 @@ export function parseLink(input: string): Link {
     return { action, ...target, key };
   }
 
-  if (rawPath === "" || rawPath.endsWith("/")) throw new Error("A write link needs the secret's path, not a folder.");
+  if (rawPath === "" || rawPath.endsWith("/")) throw new Error(`A ${action} link needs the secret's path, not a folder.`);
+  if (action === "delete") {
+    for (const name of params.keys()) {
+      if (!["mount", "path", "kv", "server", "namespace", "version", "note"].includes(name)) {
+        throw new Error(`The link has an unknown parameter "${name}".`);
+      }
+    }
+    const version = one("version");
+    if (version !== undefined && !/^[1-9][0-9]{0,8}$/.test(version)) throw new Error("version must be a version number such as 3.");
+    const secretVersion = version === undefined ? undefined : Number(version);
+    if (secretVersion !== undefined && target.version === 1) throw new Error("KV v1 has no versions; leave version out.");
+    return { action, ...target, secretVersion, note: one("note") };
+  }
   const fields: LinkField[] = [];
   const named = (key: string) => {
     if (key === "") throw new Error("A key in the link has no name.");

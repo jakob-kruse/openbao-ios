@@ -283,10 +283,29 @@ describe("openbao:// links", () => {
     expect(link.action === "write" && link.fields).toEqual([{ key: "user", value: "bob" }]);
   });
 
+  test("reads delete links for a secret or one version", () => {
+    expect(parseLink("openbao://delete?server=bao.example.com:8200&path=secret/apps/db&note=Old%20creds")).toMatchObject({
+      action: "delete",
+      path: "secret/apps/db",
+      server: "bao.example.com:8200",
+      secretVersion: undefined,
+      note: "Old creds",
+    });
+    expect(parseLink("openbao://delete?mount=secret&path=apps/db&version=3")).toMatchObject({ action: "delete", mount: "secret/", path: "apps/db", secretVersion: 3 });
+  });
+
   test("refuses links that are wrong or ambiguous", () => {
     const fails = (url: string, text: RegExp) => expect(() => parseLink(url)).toThrow(text);
     fails("https://example.com/open?path=a", /openbao:\/\//);
-    fails("openbao://delete?path=a/b", /Unknown link action/);
+    fails("openbao://remove?path=a/b", /Unknown link action/);
+    fails("openbao://delete?path=secret/apps/", /not a folder/);
+    fails("openbao://delete?mount=secret", /not a folder/);
+    fails("openbao://delete?path=a/b&version=0", /version must/);
+    fails("openbao://delete?path=a/b&version=2.5", /version must/);
+    fails("openbao://delete?path=a/b&version=1&version=2", /more than once/);
+    fails("openbao://delete?mount=kv&kv=1&path=a/b&version=2", /no versions/);
+    fails("openbao://delete?path=a/b&key=x", /unknown parameter "key"/);
+    fails("openbao://delete?path=a/b&confirm=yes", /unknown parameter "confirm"/);
     fails("openbao://open", /needs a path/);
     fails("openbao://open?path=secret/../sys/x", /\.\./);
     fails("openbao://open?path=a/b&path=a/c", /more than once/);
