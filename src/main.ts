@@ -1138,10 +1138,20 @@ function renderDelete(mount: Mount, path: string, secret: Secret, version?: numb
       } else {
         await call("DELETE", kvDeletePath(mount, path, scope));
       }
-      // Back to the secret (or version) for a recoverable delete, so Restore is right there;
-      // to the folder when the whole secret is gone.
+      // Back to the secret (or version) for a recoverable delete, so Restore is right there.
       stack.pop();
-      if (scope === "all" && version === undefined) stack.pop();
+      if (scope === "all" && version === undefined) {
+        // The secret is gone; so is every folder it alone was in. Land in the nearest one left.
+        stack.pop();
+        const folder = await nearestFolder(mount, path);
+        while (stack.at(-1)?.kind === "folder") {
+          const top = stack.at(-1) as Extract<Screen, { kind: "folder" }>;
+          if (top.mount.path !== mount.path || top.path === folder || !top.path.startsWith(folder)) break;
+          stack.pop();
+        }
+        const top = stack.at(-1);
+        if (top?.kind !== "folder" || top.mount.path !== mount.path || top.path !== folder) stack.push({ kind: "folder", mount, path: folder });
+      }
       void render();
     } catch (error) {
       status.replaceChildren(errorBox(message(error)));
@@ -1239,6 +1249,22 @@ function renderDelete(mount: Mount, path: string, secret: Secret, version?: numb
       status,
     ),
   );
+}
+
+/** The deepest folder above path that still lists something, or the mount's root. */
+async function nearestFolder(mount: Mount, path: string): Promise<string> {
+  let folder = path.slice(0, path.lastIndexOf("/") + 1);
+  while (folder !== "") {
+    try {
+      await call("GET", kvPath(mount, folder, "list"), { query: { list: "true" } });
+      return folder;
+    } catch (error) {
+      // Only a 404 means the folder is empty; on anything else, stay there and let it show.
+      if (!(error instanceof BaoError && error.status === 404) || isMissingMount(error)) return folder;
+    }
+    folder = folder.slice(0, folder.slice(0, -1).lastIndexOf("/") + 1);
+  }
+  return folder;
 }
 
 function renderEditor(mount: Mount, path: string, secret?: Secret) {

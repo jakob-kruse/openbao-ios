@@ -48,7 +48,7 @@ A delete link only opens the confirmation; the person chooses there, exactly as 
 - **With `version`, KV v2**: *Delete version N* hides that version (restorable), or *Destroy version N permanently* destroys its data after the person types the secret's name. Other versions stay.
 - **KV v1**: *Delete permanently*, after the person types the secret's name.
 
-The app refuses the link without deleting anything when the server or namespace doesn't match, when nothing is at `path`, when the version doesn't exist, or when it is already destroyed. Back leaves everything as it was. After a delete, the app shows the secret (or version) for a recoverable delete and its folder otherwise.
+The app refuses the link without deleting anything when the server or namespace doesn't match, when nothing is at `path`, when the version doesn't exist, or when it is already destroyed. Back leaves everything as it was. After a delete, the app shows the secret (or version) for a recoverable delete. After a permanent delete it shows the nearest folder above that still has something in it, because folders that held only this secret are gone with it.
 
 ## Safety rules for agents
 
