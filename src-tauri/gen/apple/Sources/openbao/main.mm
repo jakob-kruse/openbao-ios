@@ -20,6 +20,12 @@ static void hookSceneConnection(void) {
 		for (UIOpenURLContext *context in options.URLContexts) {
 			openbao_open_url(context.URL.absoluteString.UTF8String);
 		}
+		// Universal links (https://openbao.j4k4.dev/…) that launch the app come as user activities.
+		for (NSUserActivity *activity in options.userActivities) {
+			if ([activity.activityType isEqualToString:NSUserActivityTypeBrowsingWeb] && activity.webpageURL) {
+				openbao_open_url(activity.webpageURL.absoluteString.UTF8String);
+			}
+		}
 		original(self, selector, scene, session, options);
 	}));
 }

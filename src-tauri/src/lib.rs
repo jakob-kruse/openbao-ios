@@ -186,9 +186,13 @@ mod session {
 /// so a link that launched the app isn't lost before the page listens for it.
 static LINKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Keeps openbao:// links and universal links (https://openbao.j4k4.dev/<action>?…), which
+/// become the same openbao://<action>?… link.
 fn keep_link(url: &str) {
     if url.starts_with("openbao:") {
         LINKS.lock().unwrap().push(url.to_owned());
+    } else if let Some(rest) = url.strip_prefix("https://openbao.j4k4.dev/") {
+        LINKS.lock().unwrap().push(format!("openbao://{rest}"));
     }
 }
 
