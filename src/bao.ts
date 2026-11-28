@@ -483,3 +483,23 @@ export function mountFor(mounts: Mount[], path: string): Mount | undefined {
   const full = path.endsWith("/") ? path : `${path}/`;
   return mounts.filter((mount) => full.startsWith(mount.path)).sort((a, b) => b.path.length - a.path.length)[0];
 }
+
+/**
+ * When something happened, for people: "today, 11:42", "yesterday, 09:10", "3 days ago",
+ * "2 Nov" or "2 Nov 2025" (in the locale's order). Lowercase, so it reads after "Updated".
+ */
+export function formatWhen(value: string | Date, now = new Date(), locale?: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const time = date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((day(now) - day(date)) / 86_400_000);
+  if (days === 0) return `today, ${time}`;
+  if (days === 1) return `yesterday, ${time}`;
+  if (days > 1 && days < 7) return `${days} days ago`;
+  return date.toLocaleDateString(locale, {
+    day: "numeric",
+    month: "short",
+    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+}

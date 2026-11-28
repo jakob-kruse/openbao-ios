@@ -3,6 +3,7 @@ import {
   apiUrl,
   BaoError,
   formatDuration,
+  formatWhen,
   fromFields,
   generatePassword,
   isBrowsable,
@@ -336,5 +337,17 @@ describe("openbao:// links", () => {
     expect(mountFor(mounts, "secret/teams/db")?.path).toBe("secret/");
     expect(mountFor(mounts, "secrets")?.path).toBe("secrets/");
     expect(mountFor(mounts, "other/x")).toBeUndefined();
+  });
+});
+
+describe("times", () => {
+  test("counts calendar days, not 24-hour spans", () => {
+    const now = new Date(2026, 10, 28, 0, 30);
+    expect(formatWhen(new Date(2026, 10, 28, 0, 5), now, "en-GB")).toBe("today, 00:05");
+    expect(formatWhen(new Date(2026, 10, 27, 23, 50), now, "en-GB")).toBe("yesterday, 23:50");
+    expect(formatWhen(new Date(2026, 10, 22, 12, 0), now, "en-GB")).toBe("6 days ago");
+    expect(formatWhen(new Date(2026, 10, 21, 12, 0), now, "en-GB")).toBe("21 Nov");
+    expect(formatWhen(new Date(2025, 11, 30, 12, 0), now, "en-GB")).toBe("30 Dec 2025");
+    expect(formatWhen("not a date", now)).toBe("");
   });
 });
