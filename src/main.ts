@@ -148,6 +148,30 @@ async function extend(value: Session) {
   }).catch(() => {});
 }
 
+/**
+ * With Face ID on, swaps a password login's token for one from the token role
+ * auth/token/roles/openbao-ios when the server has one: a periodic token that each unlock
+ * renews, so the session doesn't end at the login's max TTL. Without the role (or the
+ * permission to use it), the login's token stays.
+ */
+async function keepAlive(value: Session): Promise<Session> {
+  if (!value.faceId || !value.issued) return value;
+  const options = { token: value.token, namespace: value.namespace };
+  try {
+    const self = (await send("GET", value.address, "auth/token/lookup-self", options)).data as { policies?: string[] };
+    const reply = await send("POST", value.address, "auth/token/create/openbao-ios", {
+      ...options,
+      body: { policies: (self.policies ?? []).filter((policy) => policy !== "default"), display_name: "openbao-ios" },
+    });
+    const token = (reply.auth as { client_token?: string } | undefined)?.client_token;
+    if (!token) return value;
+    await send("POST", value.address, "auth/token/revoke-self", options).catch(() => {});
+    return { ...value, token };
+  } catch {
+    return value;
+  }
+}
+
 async function saveSession(value: Session | null) {
   session = value;
   if (native) {
@@ -370,8 +394,8 @@ function renderLogin(error = "", given?: Partial<Session> & LoginDetails) {
           throw new Error("The server did not return a token.");
         }
       }
-      const signedIn: Session = { address: base, namespace: ns, token, issued: method !== "token", faceId: biometry !== null && faceId.checked };
       await send("GET", base, "auth/token/lookup-self", { token, namespace: ns });
+      const signedIn = await keepAlive({ address: base, namespace: ns, token, issued: method !== "token", faceId: biometry !== null && faceId.checked });
       await extend(signedIn);
       localStorage.setItem("address", base);
       localStorage.setItem("namespace", ns);
