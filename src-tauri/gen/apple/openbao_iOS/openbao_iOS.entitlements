@@ -5,6 +5,7 @@
 	<key>com.apple.developer.associated-domains</key>
 	<array>
 		<string>applinks:openbao.j4k4.dev</string>
+		<string>webcredentials:secrets.j4k4.dev</string>
 	</array>
 </dict>
 </plist>

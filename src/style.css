@@ -1299,24 +1299,30 @@ main.login {
   padding-top: 64px;
 }
 
-/* Six cells for a TOTP code, drawn over one real input (so AutoFill and paste work). */
+/*
+ * A TOTP code: one real, visible input (so paste, the edit menu and one-time-code AutoFill
+ * work; WebKit hides them for transparent fields) drawn over six cells. The digits line up
+ * with the cells because the input uses a monospace font with letter spacing of one cell
+ * pitch minus one character (1ch).
+ */
 .code {
+  --pitch: min(72px, calc((100vw - 32px - env(safe-area-inset-left) - env(safe-area-inset-right)) / 6));
   position: relative;
-  display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 8px;
+  display: flex;
+  height: 58px;
   margin-bottom: 18px;
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 28px;
+  font-weight: 600;
 }
 
 .code .cell {
-  display: grid;
-  place-items: center;
-  height: 58px;
+  flex: none;
+  width: calc(var(--pitch) - 8px);
+  margin: 0 4px;
   border-radius: 12px;
   background: var(--card);
-  font-size: 28px;
-  font-weight: 600;
-  font-family: var(--mono);
   border: 2px solid transparent;
 }
 
@@ -1326,11 +1332,17 @@ main.login {
 
 .code input {
   position: absolute;
-  inset: 0;
-  opacity: 0.01;
-  color: transparent;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  /* Wider than six cells, so the letter spacing after the last digit never scrolls the field. */
+  width: calc(7 * var(--pitch));
+  padding: 0 0 0 calc((var(--pitch) - 1ch) / 2);
+  font: inherit;
+  letter-spacing: calc(var(--pitch) - 1ch);
+  color: var(--text);
   caret-color: transparent;
-  font-size: 16px;
+  background: transparent;
 }
 
 /* ---------------------------------------------------------------- small additions */

@@ -873,20 +873,20 @@ function askForCode(address: string, namespace: string, requirement: MfaRequirem
   return new Promise((resolve) => {
     const code = h("input", {
       name: "code",
+      id: "one-time-code",
       inputMode: "numeric",
       autocomplete: "one-time-code",
       pattern: "[0-9]*",
-      maxLength: totp ? 6 : 10,
+      // No maxLength: a pasted "123 456" would be cut before the spaces are removed.
       ariaLabel: `Code from your ${kind}`,
     });
-    // A TOTP code gets six cells drawn over one real field, so AutoFill and paste still work.
-    const cells = Array.from({ length: 6 }, () => h("span", { className: "cell" }));
+    code.setAttribute("autocorrect", "off");
+    code.spellcheck = false;
+    // A TOTP code gets six cells behind one real field, so AutoFill, paste and the edit menu still work.
+    const cells = Array.from({ length: 6 }, () => h("span", { className: "cell", ariaHidden: "true" }));
     const drawCells = () => {
-      const digits = code.value.replace(/\s+/g, "");
-      cells.forEach((cell, index) => {
-        cell.textContent = digits[index] ?? "";
-        cell.classList.toggle("active", document.activeElement === code && index === Math.min(digits.length, 5));
-      });
+      const length = code.value.length;
+      cells.forEach((cell, index) => cell.classList.toggle("active", document.activeElement === code && index === Math.min(length, 5)));
     };
     const status = h("div");
     const submit = h("button", { type: "submit", className: "primary" }, "Verify");
@@ -902,8 +902,13 @@ function askForCode(address: string, namespace: string, requirement: MfaRequirem
       cancel,
     );
     code.oninput = () => {
+      if (totp) {
+        // Pasted or autofilled codes can carry spaces, dashes or a line break; keep the digits.
+        const digits = code.value.replace(/\D/g, "").slice(0, 6);
+        if (code.value !== digits) code.value = digits;
+      }
       drawCells();
-      if (totp && code.value.replace(/\s+/g, "").length === 6 && !submit.disabled) form.requestSubmit();
+      if (totp && code.value.length === 6 && !submit.disabled) form.requestSubmit();
     };
     code.onfocus = code.onblur = drawCells;
     form.onsubmit = async (event) => {
