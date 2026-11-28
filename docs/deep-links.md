@@ -20,7 +20,7 @@ Encode every value with URL encoding (`encodeURIComponent`). Spaces become `%20`
 |---|---|---|
 | `path` | all | Required. The full path including the mount, such as `secret/apps/db/creds`. A trailing `/` means a folder (`open` only). `.`, `..` and empty segments are refused. |
 | `mount` | all | Optional. The mount, such as `secret`. `path` is then relative to it. Without `mount`, the app asks the server which mount `path` is in, which works with nested mounts too. |
-| `kv` | all | Optional, `1` or `2`. With `mount`, it skips the lookup. Normally leave it out. |
+| `kv` | all | Optional, `1` or `2`. With `mount`, it skips the lookup. Set both when you know the mount, so the link doesn't depend on the lookup. |
 | `server` | all | Optional. The server's host and port, such as `bao.example.com:8200` (a full address also works). If it doesn't match the signed-in server, the app refuses the link. Set it whenever you know it. |
 | `namespace` | all | Optional. The namespace the link is for. When it's given and differs from the session's namespace, the app refuses the link. Leave it out to use whatever namespace the app is signed in to. |
 | `key` | open, write | `open`: the key to highlight. `write`: a key the person types or pastes. Repeat it for several keys. |

@@ -1415,7 +1415,14 @@ async function resolveLink(link: Link): Promise<{ mount: Mount; path: string }> 
     // Fall back to the mount list below.
   }
   if (!mount) {
-    const mounts = await call("GET", "sys/internal/ui/mounts").then(parseMounts, () => [] as Mount[]);
+    // A failing list (expired token, no network) keeps its status, so render() can tell an
+    // ended session apart and the message says what failed instead of blaming the link.
+    const mounts = await call("GET", "sys/internal/ui/mounts").then(parseMounts, (error: unknown) => {
+      throw new BaoError(
+        `Can't tell which key/value mount ${full} is in: ${message(error)} The link can name it with mount= and kv=.`,
+        error instanceof BaoError ? error.status : 0,
+      );
+    });
     mount = mountFor(mounts.filter(isBrowsable), full);
   }
   if (!mount || (link.mount && mount.path !== link.mount)) {
