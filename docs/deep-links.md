@@ -10,7 +10,7 @@ There are three actions:
 
 - `openbao://open?…` opens a folder, a secret, or a secret with one key highlighted (to Show or Copy it). It never changes anything.
 - `openbao://write?…` opens a form for one secret. The form says which server, namespace and path it writes to and whether it creates the secret or updates an existing one. Nothing is saved until the person taps Create or Update.
-- `openbao://delete?…` opens the same delete confirmation as Delete… on a secret, for the whole secret or, with `version`, for one KV v2 version. The screen says that a link asks for it and shows the server, namespace, path, version and engine. Nothing is deleted until the person taps a delete button there; a permanent delete still needs the secret's name typed.
+- `openbao://delete?…` opens the same delete confirmation as Delete… on a secret, for the whole secret or, with `version`, for one KV v2 version. The screen says that a link asks for it and shows the server, namespace, path, version and engine. Nothing is deleted until the person taps a delete button there; a permanent delete also asks a second time ("Are you really sure?") before anything is deleted.
 
 ## Parameters
 
@@ -44,9 +44,9 @@ A write link can't delete anything, can't remove keys, and can't write outside t
 
 A delete link only opens the confirmation; the person chooses there, exactly as when they tap Delete… in the app:
 
-- **Without `version`, KV v2**: *Delete version N* hides the latest version N (it can be restored from the secret's screen), or *Delete all versions permanently* removes the secret and its history after the person types the secret's name. The soft delete names version N, so a version written after the screen opened isn't touched.
-- **With `version`, KV v2**: *Delete version N* hides that version (restorable), or *Destroy version N permanently* destroys its data after the person types the secret's name. Other versions stay.
-- **KV v1**: *Delete permanently*, after the person types the secret's name.
+- **Without `version`, KV v2**: *Delete version N* hides the latest version N (it can be restored from the secret's screen), or *Delete all versions permanently* removes the secret and its history after the person confirms a second time ("Are you really sure?"). The soft delete names version N, so a version written after the screen opened isn't touched.
+- **With `version`, KV v2**: *Delete version N* hides that version (restorable), or *Destroy version N permanently* destroys its data after the person confirms a second time. Other versions stay.
+- **KV v1**: *Delete permanently*, after the person confirms a second time.
 
 The app refuses the link without deleting anything when the server or namespace doesn't match, when nothing is at `path`, when the version doesn't exist, or when it is already destroyed. Back leaves everything as it was. After a delete, the app shows the secret (or version) for a recoverable delete. After a permanent delete it shows the nearest folder above that still has something in it, because folders that held only this secret are gone with it.
 

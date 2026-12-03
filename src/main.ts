@@ -1671,10 +1671,20 @@ function renderDelete(mount: Mount, path: string, secret: Secret, version?: numb
   }
 
   const permanent = version !== undefined ? `Destroy version ${version}` : mount.version === 1 ? "Delete permanently" : "Delete all versions";
-  const confirm = textInput({ name: "confirm", placeholder: `Type ${name} to confirm`, className: "confirm-input", ariaLabel: `Type ${name} to confirm` });
-  const hard = h("button", { type: "button", className: "destructive", disabled: true }, permanent);
-  confirm.oninput = () => (hard.disabled = confirm.value.trim() !== name);
-  hard.onclick = () => void run(hard, permanent, "all");
+  const hard = h("button", { type: "button", className: "destructive" }, `${permanent}…`);
+  // The button is the first confirmation; this sheet is the second, so a permanent delete takes two deliberate taps.
+  hard.onclick = async () => {
+    const choice = await ask(
+      "Are you really sure?",
+      version !== undefined
+        ? `This destroys the data of version ${version} of ${name}. It can't be undone.`
+        : mount.version === 1
+          ? `This deletes ${name} for good. It can't be undone.`
+          : `This deletes every version of ${name} and its history. It can't be undone.`,
+      [{ label: permanent, danger: true }],
+    );
+    if (choice === 0) await run(hard, `${permanent}…`, "all");
+  };
   sections.push(
     h(
       "section",
@@ -1690,7 +1700,6 @@ function renderDelete(mount: Mount, path: string, secret: Secret, version?: numb
             ? "KV v1 keeps no history: the secret is gone for good and can't be restored."
             : "Destroys every version and the secret's history. This can't be undone.",
       ),
-      confirm,
       hard,
     ),
   );
