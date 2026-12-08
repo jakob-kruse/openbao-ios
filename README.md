@@ -2,7 +2,7 @@
 
 An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vault) servers. It uses the same stack as Crow for iOS: a [Tauri 2](https://v2.tauri.app) shell that runs a small Vite + TypeScript web UI (`src/`) in WKWebView, with a Rust core (`src-tauri/`). The app is bundle ID `dev.j4k4.openbao`, team `5UY97HW88N`, and needs iOS 18 or later.
 
-## What it does (0.10.0)
+## What it does (0.11.0)
 
 - Four tabs: Secrets, Policies, Tools and Account, each with its own navigation stack. Each screen's main action (New secret, Edit, Save, +) sits at the top right; other actions are rows, and destructive ones are red rows that ask first. Sign out is on the Account tab and asks before revoking the token. The accent is the icon's teal; icons are a small set of inline SVG line icons in `src/icons.ts` (based on Lucide).
 - Connect to a server by address, with an optional namespace.
@@ -24,7 +24,7 @@ An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vaul
 - Policies: list, read, create, edit and delete ACL policies (root is read-only, default can't be deleted).
 - Token & account: the token's details, renew it, copy its accessor, create a child token with chosen policies, TTL and number of uses, and change the own password after a userpass login (needs update on `auth/<mount>/users/<name>/password`).
 - Long lists have a filter field.
-- `openbao://` links ([docs/deep-links.md](docs/deep-links.md)) open a folder, a secret or one key of a secret, or open a form that asks for values (typed, prefilled with non-secret values, or generated on the device) and creates or updates one secret. The form shows the server, path and engine, whether it creates or updates (and which keys stay), and saves only when you tap the button. A delete link opens the delete confirmation for a secret or one KV v2 version and says a link asked for it; nothing is deleted until you confirm there. Agents can send such links instead of asking you to type paths. Each link also works as `https://openbao.j4k4.dev/<action>?…`, which chats make tappable: a universal link that opens the app directly, with a forwarding page (`links/worker.js`, a Cloudflare Worker) as fallback.
+- `openbao://` links ([docs/deep-links.md](docs/deep-links.md)) open a folder, a secret or one key of a secret, or open a form that asks for values (typed, prefilled with non-secret values, or generated on the device) and creates or updates one secret. The form shows the server, path and engine, whether it creates or updates (and which keys stay), and saves only when you tap the button. A delete link opens the delete confirmation for a secret or one KV v2 version and says a link asked for it; nothing is deleted until you confirm there. A delete link that names keys lists exactly those keys and the keys that stay, and on confirmation writes a new version without them (check-and-set), so the previous version still has them. Agents can send such links instead of asking you to type paths. Each link also works as `https://openbao.j4k4.dev/<action>?…`, which chats make tappable: a universal link that opens the app directly, with a forwarding page (`links/worker.js`, a Cloudflare Worker) as fallback.
 
 Not in this version: using transit, PKI, TOTP or other non-KV engines, managing auth methods, entities and groups, leases, and OIDC, AppRole or certificate login.
 

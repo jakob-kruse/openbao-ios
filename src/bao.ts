@@ -368,14 +368,18 @@ interface LinkTarget {
 export type Link =
   | (LinkTarget & { action: "open"; key?: string })
   | (LinkTarget & { action: "write"; fields: LinkField[]; mode: "any" | "create" | "update"; note?: string })
-  /** Opens the delete confirmation for a secret, or for one KV v2 version; it never deletes by itself. */
-  | (LinkTarget & { action: "delete"; secretVersion?: number; note?: string });
+  /**
+   * Opens the delete confirmation for a secret, for one KV v2 version, or (with keys) for
+   * removing those keys from the secret; it never deletes by itself.
+   */
+  | (LinkTarget & { action: "delete"; secretVersion?: number; keys?: string[]; note?: string });
 
 /**
  * Parses an openbao:// link (docs/deep-links.md), or throws an Error saying what is wrong.
  * openbao://open?path=secret/apps/db/creds&key=password opens a folder, secret or key;
  * openbao://write?path=…&key=password&prefill.username=app&generate.token=40 asks for values to save;
- * openbao://delete?path=…&version=3 asks whether to delete a secret or one version.
+ * openbao://delete?path=…&version=3 asks whether to delete a secret or one version;
+ * openbao://delete?path=…&key=OLD&key=UNUSED asks to delete those keys and keep the rest.
  */
 export function parseLink(input: string): Link {
   let url: URL;
@@ -424,7 +428,7 @@ export function parseLink(input: string): Link {
   if (rawPath === "" || rawPath.endsWith("/")) throw new Error(`A ${action} link needs the secret's path, not a folder.`);
   if (action === "delete") {
     for (const name of params.keys()) {
-      if (!["mount", "path", "kv", "server", "namespace", "version", "note"].includes(name)) {
+      if (!["mount", "path", "kv", "server", "namespace", "version", "key", "note"].includes(name)) {
         throw new Error(`The link has an unknown parameter "${name}".`);
       }
     }
@@ -432,7 +436,12 @@ export function parseLink(input: string): Link {
     if (version !== undefined && !/^[1-9][0-9]{0,8}$/.test(version)) throw new Error("version must be a version number such as 3.");
     const secretVersion = version === undefined ? undefined : Number(version);
     if (secretVersion !== undefined && target.version === 1) throw new Error("KV v1 has no versions; leave version out.");
-    return { action, ...target, secretVersion, note: one("note") };
+    const keys = params.getAll("key").map((key) => key.trim());
+    if (keys.includes("")) throw new Error("A key in the link has no name.");
+    const twice = keys.find((key, i) => keys.indexOf(key) !== i);
+    if (twice !== undefined) throw new Error(`The link names the key "${twice}" more than once.`);
+    if (keys.length > 0 && secretVersion !== undefined) throw new Error("A link that deletes keys can't name a version.");
+    return { action, ...target, secretVersion, ...(keys.length > 0 ? { keys } : {}), note: one("note") };
   }
   const fields: LinkField[] = [];
   const named = (key: string) => {

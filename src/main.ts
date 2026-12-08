@@ -1959,7 +1959,7 @@ async function renderLink(url: string) {
   const link = parseLink(url);
   const { mount, path } = await resolveLink(link);
   if (link.action === "write") return renderLinkWrite(link, mount, path);
-  if (link.action === "delete") return renderLinkDelete(link, mount, path);
+  if (link.action === "delete") return link.keys ? renderLinkDeleteKeys(link, link.keys, mount, path) : renderLinkDelete(link, mount, path);
   // An open link becomes the folder or secret screen it points to.
   stack[stack.length - 1] =
     path === "" || path.endsWith("/") ? { kind: "folder", mount, path } : { kind: "secret", mount, path, key: link.key };
@@ -1995,6 +1995,100 @@ async function renderLinkDelete(link: Extract<Link, { action: "delete" }>, mount
     { kind: "delete", mount, path, secret, version, link: { note: link.note } },
   );
   return render();
+}
+
+/**
+ * A delete link with keys: lists exactly the keys it removes and the keys that stay, and on
+ * confirmation writes the secret again without them. On KV v2 that is a new version with
+ * check-and-set, so the old version still has the keys and nothing written meanwhile is lost.
+ * KV v1 has no history, so it asks a second time.
+ */
+async function renderLinkDeleteKeys(link: Extract<Link, { action: "delete" }>, keys: string[], mount: Mount, path: string) {
+  const full = joinPath(mount.path, path);
+  const name = lastSegment(path);
+  const title = "Request from a link";
+  let secret: Secret;
+  try {
+    secret = await readSecret(call("GET", kvPath(mount, path, "read")), mount.version);
+  } catch (error) {
+    if (!isMissingMount(error) && error instanceof BaoError && error.status === 404) throw new Error(`There is nothing at ${full}. Nothing was deleted.`);
+    throw error;
+  }
+  if (secret.deleted || !secret.values) throw new Error(`The latest version of ${full} is deleted. Restore it first; nothing was deleted.`);
+  const current = secret.values;
+  const missing = keys.filter((key) => !Object.hasOwn(current, key));
+  if (missing.length > 0) {
+    throw new Error(`${full} has no key${missing.length > 1 ? "s" : ""} ${missing.join(", ")}. Nothing was deleted.`);
+  }
+  const kept = Object.keys(current).filter((key) => !keys.includes(key));
+  if (kept.length === 0) {
+    throw new Error(`The link would delete every key of ${full}. To delete the whole secret, use a delete link without key. Nothing was deleted.`);
+  }
+  const host = hostOf(session!.address);
+  const v = secret.version;
+  const count = keys.length === 1 ? "1 key" : `${keys.length} keys`;
+
+  const status = h("div");
+  const label = `Delete ${count}`;
+  const confirm = h("button", { type: "button", className: "destructive" }, mount.version === 1 ? `${label}…` : label);
+  confirm.onclick = async () => {
+    if (mount.version === 1) {
+      const choice = await ask("Are you really sure?", `KV v1 keeps no history: ${keys.join(", ")} can't be restored.`, [{ label, danger: true }]);
+      if (choice !== 0) return;
+    }
+    await attempt(confirm, "Deleting…", status, async () => {
+      const values = Object.fromEntries(Object.entries(current).filter(([key]) => !keys.includes(key)));
+      await call("POST", kvPath(mount, path, "write"), { body: writeBody(mount, values, v ?? 0) }).catch((error: unknown) => {
+        if (error instanceof BaoError && /check-and-set|Someone changed/i.test(error.message)) {
+          throw new Error(`${full} changed since the link opened. Go back and open the link again.`);
+        }
+        throw error;
+      });
+      stack[stack.length - 1] = { kind: "secret", mount, path };
+      void render();
+      toast(`Deleted ${count} from ${name}`);
+    });
+  };
+
+  showPage(
+    {
+      title,
+      modal: { onCancel: back },
+      dock: h("div", { className: "buttons" }, confirm, h("p", { className: "footnote" }, `${full} on ${host}`)),
+    },
+    banner(
+      "warn",
+      keys.length === 1 ? "A link asks you to delete a key" : `A link asks you to delete ${count}`,
+      `Nothing is deleted until you tap ${label}. Cancel if you didn't expect this.`,
+    ),
+    h(
+      "section",
+      { className: "card" },
+      h("div", { className: "request-head" }, badge("DELETE KEYS", "danger", true), h("code", {}, full)),
+      h(
+        "dl",
+        { className: "facts" },
+        h("dt", {}, "Server"),
+        h("dd", {}, host),
+        session!.namespace ? h("dt", {}, "Namespace") : null,
+        session!.namespace ? h("dd", {}, session!.namespace) : null,
+        h("dt", {}, "Engine"),
+        h("dd", {}, `KV v${mount.version} at ${mount.path}`),
+        h("dt", {}, "Writes"),
+        h("dd", {}, mount.version === 1 ? "replaces it (KV v1)" : `version ${(v ?? 0) + 1} (now ${v})`),
+      ),
+      h("div", { className: "quote" }, `Keeps ${kept.join(", ")}`),
+    ),
+    link.note ? noteCard(link.note) : null,
+    group(
+      keys.length === 1 ? "Key to delete" : "Keys to delete",
+      list(keys.map((key) => row(h("span", { className: "key-name" }, key), { icon: "trash", danger: true }))),
+      mount.version === 1
+        ? "KV v1 keeps no history, so these values can't be restored."
+        : `Version ${v} keeps these values; restore them from Version history if needed.`,
+    ),
+    status,
+  );
 }
 
 /**

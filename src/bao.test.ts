@@ -293,6 +293,18 @@ describe("openbao:// links", () => {
       note: "Old creds",
     });
     expect(parseLink("openbao://delete?mount=secret&path=apps/db&version=3")).toMatchObject({ action: "delete", mount: "secret/", path: "apps/db", secretVersion: 3 });
+    // A delete link without key deletes the secret, so it must not carry an (empty) key list.
+    expect(parseLink("openbao://delete?path=secret/apps/db")).not.toHaveProperty("keys");
+  });
+
+  test("reads delete links that name keys to remove, in the link's order", () => {
+    expect(parseLink("openbao://delete?mount=secret&kv=2&path=apps/db&key=B_TOKEN&key=%20A_KEY%20&note=Unused")).toMatchObject({
+      action: "delete",
+      path: "apps/db",
+      keys: ["B_TOKEN", "A_KEY"],
+      secretVersion: undefined,
+      note: "Unused",
+    });
   });
 
   test("refuses links that are wrong or ambiguous", () => {
@@ -305,7 +317,10 @@ describe("openbao:// links", () => {
     fails("openbao://delete?path=a/b&version=2.5", /version must/);
     fails("openbao://delete?path=a/b&version=1&version=2", /more than once/);
     fails("openbao://delete?mount=kv&kv=1&path=a/b&version=2", /no versions/);
-    fails("openbao://delete?path=a/b&key=x", /unknown parameter "key"/);
+    fails("openbao://delete?path=a/b&key=x&key=x", /"x" more than once/);
+    fails("openbao://delete?path=a/b&key=", /no name/);
+    fails("openbao://delete?path=a/b&key=x&version=2", /can't name a version/);
+    fails("openbao://delete?path=a/b&keys=x", /unknown parameter "keys"/);
     fails("openbao://delete?path=a/b&confirm=yes", /unknown parameter "confirm"/);
     fails("openbao://open", /needs a path/);
     fails("openbao://open?path=secret/../sys/x", /\.\./);
