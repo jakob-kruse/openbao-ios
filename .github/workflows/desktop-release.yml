@@ -2,9 +2,12 @@ name: Desktop release
 
 # Pushing a tag desktop-v<version>, such as desktop-v0.11.0, builds OpenBao for
 # macOS (universal) and Windows and publishes both to the GitHub release of that tag.
+# Running it by hand (workflow_dispatch) builds both and keeps the installers as run
+# artifacts, without a release.
 on:
   push:
     tags: ["desktop-v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -43,7 +46,12 @@ jobs:
 
       - id: version
         shell: bash
-        run: echo "version=${GITHUB_REF_NAME#desktop-v}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/desktop-v* ]]; then
+            echo "version=${GITHUB_REF_NAME#desktop-v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(jq -r .version src-tauri/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -53,7 +61,7 @@ jobs:
           args: >-
             ${{ matrix.args }}
             --config '{"version":"${{ steps.version.outputs.version }}","bundle":{"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.icns","icons/icon.ico"]}}'
-          tagName: ${{ github.ref_name }}
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           releaseName: OpenBao ${{ steps.version.outputs.version }} for macOS and Windows
           releaseBody: |
             Desktop builds of OpenBao. The macOS app is a universal build (Apple silicon and Intel). Neither build is code signed:
@@ -61,3 +69,12 @@ jobs:
             - Windows: run the .msi or -setup.exe installer and choose More info > Run anyway when SmartScreen warns.
           releaseDraft: false
           prerelease: false
+
+      - if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbao-${{ matrix.platform }}
+          path: |
+            src-tauri/target/**/bundle/dmg/*.dmg
+            src-tauri/target/**/bundle/msi/*.msi
+            src-tauri/target/**/bundle/nsis/*.exe

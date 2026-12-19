@@ -211,7 +211,39 @@ fn take_links() -> Vec<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    // On macOS and Windows, the deep-link plugin hands over openbao:// links (the scheme is in
+    // tauri.macos.conf.json and tauri.windows.conf.json). Windows starts a second instance with
+    // the link as its argument; single-instance passes it to the running one and closes it.
+    #[cfg(any(target_os = "macos", windows))]
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            use tauri::Manager;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        .setup(|app| {
+            use tauri::Emitter;
+            use tauri_plugin_deep_link::DeepLinkExt;
+            // A link that started the app on Windows arrived before this listener existed.
+            for url in app.deep_link().get_current()?.unwrap_or_default() {
+                keep_link(url.as_str());
+            }
+            let handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    keep_link(url.as_str());
+                }
+                let _ = handle.emit("links", ());
+            });
+            Ok(())
+        });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             take_links,
             bao_request,
@@ -223,7 +255,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("OpenBao could not start its window")
         .run(|_app, _event| {
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            #[cfg(target_os = "ios")]
             if let tauri::RunEvent::Opened { urls } = _event {
                 use tauri::Emitter;
                 for url in &urls {

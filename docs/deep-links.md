@@ -1,10 +1,10 @@
 # openbao:// links
 
-OpenBao for iOS (0.6 and later) opens `openbao://` links. An agent or a script can send one to show a folder, a secret or one key, to ask the person for values and save them at a given path, (0.7 and later) to ask the person to delete a secret or one version, or (0.11 and later) to delete one or more keys from a secret. Tapping the link opens the app. If the app isn't signed in or is locked, it opens the link after sign-in or Face ID.
+OpenBao for iOS (0.6 and later) and the macOS and Windows apps open `openbao://` links. An agent or a script can send one to show a folder, a secret or one key, to ask the person for values and save them at a given path, (0.7 and later) to ask the person to delete a secret or one version, or (0.11 and later) to delete one or more keys from a secret. Tapping the link opens the app. If the app isn't signed in or is locked, it opens the link after sign-in or Face ID.
 
 ## https links
 
-Many chat apps, including Amp, don't make `openbao://` links tappable. Every link also works as an https link on `openbao.j4k4.dev`: replace `openbao://` with `https://openbao.j4k4.dev/`, such as `https://openbao.j4k4.dev/open?path=secret/`. Send this form in chats. With the app installed (0.8 and later), iOS opens the app directly (universal link). Otherwise the page forwards to the `openbao://` link and shows a button for it. The page is a Cloudflare Worker (`links/worker.js`) that stores and logs nothing; it also serves the `apple-app-site-association` file.
+Many chat apps, including Amp, don't make `openbao://` links tappable. Every link also works as an https link on `openbao.j4k4.dev`: replace `openbao://` with `https://openbao.j4k4.dev/`, such as `https://openbao.j4k4.dev/open?path=secret/`. Send this form in chats. With the app installed (0.8 and later), iOS opens the app directly (universal link). Otherwise, and always on macOS and Windows, the page forwards to the `openbao://` link and shows a button for it. The page is a Cloudflare Worker (`links/worker.js`) that stores and logs nothing; it also serves the `apple-app-site-association` file.
 
 There are three actions:
 
