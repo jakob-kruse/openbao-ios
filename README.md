@@ -39,6 +39,10 @@ Not in this version: using transit, PKI, TOTP or other non-KV engines, managing 
 
 To try the UI locally against a dev server: `bao server -dev -dev-root-token-id=root`, enable CORS (`bao write sys/config/cors enabled=true allowed_origins='*' allowed_headers='X-Vault-Request,X-Vault-Token,X-Vault-Namespace,X-Vault-Wrap-TTL,Content-Type'`), then `bun run dev` and sign in to `http://127.0.0.1:8200` with the token `root`.
 
+## macOS and Windows
+
+The same app also builds for the desktop. Pushing a tag `desktop-v<version>` runs `.github/workflows/desktop-release.yml`, which builds a universal macOS `.dmg` and Windows `.msi` and `-setup.exe` installers and publishes them as a GitHub release. The builds aren't code signed, so macOS and Windows warn before the first launch. On macOS the session stays in the login Keychain (without Face ID); on Windows it is kept only while the app runs. `openbao://` links aren't registered on the desktop.
+
 ## TestFlight
 
 Builds run on an Amp Mac satellite, like Crow's satellite fallback (Xcode Cloud isn't set up for this repository):

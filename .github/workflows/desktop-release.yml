@@ -1,0 +1,63 @@
+name: Desktop release
+
+# Pushing a tag desktop-v<version>, such as desktop-v0.11.0, builds OpenBao for
+# macOS (universal) and Windows and publishes both to the GitHub release of that tag.
+on:
+  push:
+    tags: ["desktop-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: --target universal-apple-darwin
+          - platform: windows-latest
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: bun install --frozen-lockfile
+
+      # The repository keeps only icons/icon.png (see README); the desktop bundles
+      # also need .icns and .ico, so generate them for this build only.
+      - run: bun tauri icon app-icon.png
+
+      - id: version
+        shell: bash
+        run: echo "version=${GITHUB_REF_NAME#desktop-v}" >> "$GITHUB_OUTPUT"
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tauriScript: bun tauri
+          args: >-
+            ${{ matrix.args }}
+            --config '{"version":"${{ steps.version.outputs.version }}","bundle":{"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.icns","icons/icon.ico"]}}'
+          tagName: ${{ github.ref_name }}
+          releaseName: OpenBao ${{ steps.version.outputs.version }} for macOS and Windows
+          releaseBody: |
+            Desktop builds of OpenBao. The macOS app is a universal build (Apple silicon and Intel). Neither build is code signed:
+            - macOS: open the .dmg, drag OpenBao to Applications, then run `xattr -dr com.apple.quarantine /Applications/OpenBao.app` once, or allow it under System Settings > Privacy & Security.
+            - Windows: run the .msi or -setup.exe installer and choose More info > Run anyway when SmartScreen warns.
+          releaseDraft: false
+          prerelease: false
