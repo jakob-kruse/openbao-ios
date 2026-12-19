@@ -2,6 +2,13 @@
 
 An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vault) servers. It uses the same stack as Crow for iOS: a [Tauri 2](https://v2.tauri.app) shell that runs a small Vite + TypeScript web UI (`src/`) in WKWebView, with a Rust core (`src-tauri/`). The app is bundle ID `dev.j4k4.openbao`, team `5UY97HW88N`, and needs iOS 18 or later.
 
+<p>
+  <img src="docs/screenshots/sign-in.png" width="200" alt="Sign in with a username and password">
+  <img src="docs/screenshots/engines.png" width="200" alt="The secret engines the token can see">
+  <img src="docs/screenshots/secret.png" width="200" alt="A KV v2 secret with masked values">
+  <img src="docs/screenshots/history.png" width="200" alt="A secret's version history">
+</p>
+
 ## What it does (0.11.0)
 
 - Four tabs: Secrets, Policies, Tools and Account, each with its own navigation stack. Each screen's main action (New secret, Edit, Save, +) sits at the top right; other actions are rows, and destructive ones are red rows that ask first. Sign out is on the Account tab and asks before revoking the token. The accent is the icon's teal; icons are a small set of inline SVG line icons in `src/icons.ts` (based on Lucide).
