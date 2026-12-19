@@ -1,6 +1,6 @@
-# OpenBao for iOS
+# OpenBao
 
-An iPhone and iPad client for [OpenBao](https://openbao.org) (and HashiCorp Vault) servers. It uses the same stack as Crow for iOS: a [Tauri 2](https://v2.tauri.app) shell that runs a small Vite + TypeScript web UI (`src/`) in WKWebView, with a Rust core (`src-tauri/`). The app is bundle ID `dev.j4k4.openbao`, team `5UY97HW88N`, and needs iOS 18 or later.
+A client for [OpenBao](https://openbao.org) (and HashiCorp Vault) servers on iPhone, iPad, macOS and Windows. It uses the same stack as Crow for iOS: a [Tauri 2](https://v2.tauri.app) shell that runs a small Vite + TypeScript web UI (`src/`) in the system web view (WKWebView, WebView2), with a Rust core (`src-tauri/`). The app is bundle ID `dev.j4k4.openbao`, team `5UY97HW88N`, and needs iOS 18 or later on iPhone and iPad.
 
 <p>
   <img src="docs/screenshots/sign-in.png" width="200" alt="Sign in with a username and password">
